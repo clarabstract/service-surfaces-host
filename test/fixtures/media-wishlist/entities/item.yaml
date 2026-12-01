@@ -1,0 +1,63 @@
+format: https://github.com/clarabstract/spec-service/blob/v0.2/references/entity-spec-format.md
+entity: item
+description: >
+  A movie, show season or game someone wants, saved on the one
+  wishlist under a name that identifies it on its own. Its status
+  records how obtaining it is going.
+synonyms: [wishlist item, entry]
+identity:
+  same-when: >
+    Two items are the same when their {properties.title} is exactly
+    the same, character for character, whatever their
+    {properties.kind} or {properties.status}: "Dune (2021)" is one
+    item however many times it is added.
+  referred-to-as: >
+    By title: "Dune (2021)", "Shogun (2024) S01".
+  serves: [media-wishlist:requirements.dedupe.unique-name]
+properties:
+  title:
+    meaning: >
+      the item's name, which identifies it on its own and is also
+      the search term scripts use
+    type: short-text
+    required: true
+    changeable: false
+    untrusted: true
+  kind:
+    type: one-of
+    values: [movie, show, game]
+    required: true
+    changeable: false
+  status:
+    type: lifecycles.status
+lifecycles:
+  status:
+    starts: states.new
+    states:
+      new: saved; nobody has started on it yet
+      searching: someone is looking for a way to obtain it
+      obtaining: it is being obtained
+      obtained: obtained; it stays that way until removed
+    transitions:
+      start-search:
+        from: [states.new, states.searching, states.obtaining]
+        to: states.searching
+        serves:
+          - media-wishlist:requirements.status.mark
+          - media-wishlist:requirements.integrations.script-processes-new-items
+      start-obtaining:
+        from: [states.new, states.searching, states.obtaining]
+        to: states.obtaining
+        serves:
+          - media-wishlist:requirements.status.mark
+          - media-wishlist:requirements.integrations.script-processes-new-items
+      obtain:
+        from: [states.new, states.searching, states.obtaining]
+        to: states.obtained
+        serves:
+          - media-wishlist:requirements.status.mark
+          - media-wishlist:requirements.integrations.script-processes-new-items
+    final: [states.obtained]
+    serves:
+      - media-wishlist:requirements.status.obtained-final
+      - media-wishlist:requirements.integrations.correct-final-item

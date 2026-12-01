@@ -1,21 +1,30 @@
+export { createService, ServiceSettingsError, REQUEST_TIMEOUT_MS } from './create-service.ts';
 export {
-  createService,
+  SURFACE_NAMES,
+  BUILT_SURFACES,
   DEFAULT_MAX_REQUEST_BODY_SIZE,
-  REQUEST_TIMEOUT_MS,
-  GRAPHQL_PATH,
-  type ServiceOptions,
+  type SurfaceName,
+  type ServiceSettings,
+  type GraphqlSettings,
   type DatabaseSettings,
-} from './create-service.ts';
-export { useAuthenticateBeforeBody, type Authenticate } from './authenticate-plugin.ts';
+} from './settings.ts';
+export { MCP_PATH } from './login-discovery.ts';
+export { requestPath } from './router.ts';
+export { GRAPHQL_PATH, type Mode } from 'graphql-surface';
+export type { TokenCheckSettings, TrustedIssuer, ClaimsMapper, ClaimsMapping } from 'jwt-tenant-auth';
+// What a service author needs to write handlers, so a service depends on this package alone.
 export {
-  notBuilt,
   declaredError,
   newId,
-  ERROR_CODES,
+  newWireId,
+  encodeId,
+  decodeId,
+  MASKED_MESSAGE,
   ServiceDefinitionError,
   TenantWallError,
   type Caller,
   type Handler,
   type HandlerContext,
   type Logger,
+  type WallGap,
 } from 'graphql-command-runner';

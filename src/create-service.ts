@@ -1,40 +1,29 @@
 import http from 'node:http';
+import type { Duplex } from 'node:stream';
 import postgres from 'postgres';
-import { createYoga } from 'graphql-yoga';
-import { createCommandRunner, loadTypeDefs, type Handler, type Logger } from 'graphql-command-runner';
-import { useAuthenticateBeforeBody, type Authenticate } from './authenticate-plugin.ts';
-import { useRequestBodyLimit } from './body-limit-plugin.ts';
-import { yogaLogger } from './yoga-logger.ts';
+import { createCommandRunner, loadTypeDefs, type Logger } from 'graphql-command-runner';
+import { createGraphqlSurface } from 'graphql-surface';
+import { createTokenCheck } from 'jwt-tenant-auth';
+import { loginDiscovery } from './login-discovery.ts';
+import { continueWhenBodyIsRead, createRouter, type Mount } from './router.ts';
+import { BUILT_SURFACES, readSettings, type DatabaseSettings, type ServiceSettings } from './settings.ts';
 
-export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 export const REQUEST_TIMEOUT_MS = 30_000;
-export const GRAPHQL_PATH = '/graphql';
-
-/** Settings for the service's Postgres pool: a connection URL, or postgres.js options with an optional `url`. */
-export type DatabaseSettings = string | (postgres.Options<Record<string, postgres.PostgresType>> & { url?: string });
-
-export interface ServiceOptions {
-  /** The service's name, which its scopes start with: `<name>:read` and `<name>:write`. */
-  serviceName: string;
-  /** The service's `schema.graphql` and the framework's `framework.graphql`. */
-  schemaFiles: readonly string[];
-  /** One handler per query and mutation in the schema, keyed by operation name. */
-  handlers: Readonly<Record<string, Handler>>;
-  /** How to reach Postgres, as the service's own login: one that owns no tables. */
-  database: DatabaseSettings;
-  /** Turns a request's headers into its caller, or nothing when there's no valid token. */
-  authenticate: Authenticate;
-  /** The largest request body accepted, in bytes. 1 MiB by default. */
-  maxRequestBodySize?: number;
-  logger?: Logger;
-  /** Which database schemas the startup wall check covers. Every non-system schema by default. */
-  databaseSchemas?: readonly string[];
-}
 
 const consoleLogger: Logger = {
   error: (message, details) => console.error(message, details ?? ''),
   warn: (message, details) => console.warn(message, details ?? ''),
 };
+
+/** The settings were plain data that can't be served. */
+export class ServiceSettingsError extends Error {
+  readonly problems: readonly string[];
+  constructor(problems: readonly string[]) {
+    super(`The service can't start:\n${problems.map((p) => `- ${p}`).join('\n')}`);
+    this.name = 'ServiceSettingsError';
+    this.problems = problems;
+  }
+}
 
 function connect(database: DatabaseSettings): postgres.Sql {
   const quiet = { onnotice: () => {} };
@@ -44,63 +33,90 @@ function connect(database: DatabaseSettings): postgres.Sql {
 }
 
 /**
+ * Answers a request Node's parser refused (malformed, headers too large,
+ * timed out) with a bare status and nothing else, and logs why. Never the
+ * raw packet: it can hold a token.
+ */
+function answerClientError(error: Error & { code?: string }, socket: Duplex, logger: Logger): void {
+  if (error.code !== 'ECONNRESET') logger.warn('refused a malformed request', { code: error.code, message: error.message });
+  const inFlight = (socket as { _httpMessage?: unknown })._httpMessage;
+  if (error.code === 'ECONNRESET' || !socket.writable || inFlight) {
+    socket.destroy();
+    return;
+  }
+  const status =
+    error.code === 'HPE_HEADER_OVERFLOW'
+      ? '431 Request Header Fields Too Large'
+      : error.code === 'ERR_HTTP_REQUEST_TIMEOUT'
+        ? '408 Request Timeout'
+        : '400 Bad Request';
+  socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+}
+
+/**
  * Prepares a service and returns its HTTP server, not yet listening. It
- * refuses (rejects) if the handlers and operations don't match one to one, if
- * an operation allows no roles, or if the database login could see past the
+ * rejects, and nothing listens, when the settings can't be served, when the
+ * handlers and operations don't match one to one (or anything else the
+ * command runner refuses), or when the database login could see past the
  * tenant wall. Closing the server ends the database pool.
  */
-export async function createService(options: ServiceOptions): Promise<http.Server> {
-  const logger = options.logger ?? consoleLogger;
-  const maxRequestBodySize = options.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
-  if (!Number.isSafeInteger(maxRequestBodySize) || maxRequestBodySize < 0) {
-    throw new TypeError('maxRequestBodySize must be a whole number of bytes');
-  }
-  if (typeof options.authenticate !== 'function') throw new TypeError('authenticate must be a function');
+export async function createService(settings: ServiceSettings): Promise<http.Server> {
+  const { read, problems } = readSettings(settings);
+  const logger = settings.logger ?? consoleLogger;
+  if (problems.length) throw new ServiceSettingsError(problems);
 
-  const typeDefs = await loadTypeDefs(options.schemaFiles);
-  const sql = connect(options.database);
-  let runner;
+  // Throws a TypeError for token check settings that can't work.
+  const tokenCheck = createTokenCheck(settings.tokenCheck);
+  const typeDefs = await loadTypeDefs(settings.schemaFiles);
+
+  // The runner is built whichever surfaces are off, so a handler mismatch or
+  // a reserved argument name always stops the service.
+  const sql = connect(settings.database);
+  const mounts: Mount[] = [];
   try {
-    runner = await createCommandRunner({
+    const runner = await createCommandRunner({
       typeDefs,
-      handlers: options.handlers,
+      handlers: settings.handlers,
       sql,
-      serviceName: options.serviceName,
+      serviceName: read.serviceName,
       logger,
-      ...(options.databaseSchemas ? { wallCheck: { schemas: options.databaseSchemas } } : {}),
+      ...(settings.databaseSchemas ? { wallCheck: { schemas: settings.databaseSchemas } } : {}),
     });
+    if (read.surfacesOn.has('graphql')) {
+      mounts.push(
+        createGraphqlSurface({
+          runner,
+          authenticate: tokenCheck.authenticate,
+          ...(settings.graphql?.mode !== undefined ? { mode: settings.graphql.mode } : {}),
+          ...(settings.graphql?.registeredDocuments !== undefined ? { registeredDocuments: settings.graphql.registeredDocuments } : {}),
+          maxRequestBodySize: read.maxRequestBodySize,
+          logger,
+        }),
+      );
+    }
   } catch (error) {
     await sql.end({ timeout: 5 });
     throw error;
   }
 
-  const yoga = createYoga({
-    schema: runner.schema,
-    graphqlEndpoint: GRAPHQL_PATH,
-    multipart: false,
-    // Replaced by useRequestBodyLimit, which answers 413 for a chunked body too.
-    maxRequestBodySize: false,
-    graphiql: false,
-    landingPage: false,
-    cors: false,
-    batching: false,
-    maskedErrors: { isDev: false },
-    logging: yogaLogger(logger),
-    plugins: [useAuthenticateBeforeBody(options.authenticate, logger), useRequestBodyLimit(maxRequestBodySize)],
-  });
+  const notBuilt = [...read.surfacesOn].filter((name) => !BUILT_SURFACES.includes(name));
+  if (notBuilt.length) {
+    logger.warn(`surfaces switched on but not built yet, so not served: ${notBuilt.join(', ')}`);
+  }
 
-  // The dispatch only routes. Each surface checks the token in its own
-  // library's hook; nothing is passed along with the request.
-  const server = http.createServer({ requestTimeout: REQUEST_TIMEOUT_MS }, (req, res) => {
-    const url = req.url ?? '/';
-    const query = url.indexOf('?');
-    const path = query === -1 ? url : url.slice(0, query);
-    if (path === GRAPHQL_PATH) {
-      void yoga(req, res);
-      return;
-    }
-    res.writeHead(404, { 'content-length': '0', connection: 'close' }).end();
+  const discovery = read.surfacesOn.has('mcp')
+    ? loginDiscovery({ publicOrigin: read.publicOrigin, trustedIssuers: tokenCheck.trustedIssuers, serviceName: read.serviceName })
+    : null;
+  const route = createRouter({ mounts, discovery, logger });
+
+  const server = http.createServer({ requestTimeout: REQUEST_TIMEOUT_MS }, route);
+  // With a listener here Node no longer answers `100 Continue` by itself, so a
+  // caller without a token isn't invited to send its body.
+  server.on('checkContinue', (req, res) => {
+    continueWhenBodyIsRead(req, res);
+    route(req, res);
   });
+  server.on('clientError', (error, socket) => answerClientError(error as Error & { code?: string }, socket, logger));
   server.once('close', () => {
     void sql.end({ timeout: 5 });
   });
