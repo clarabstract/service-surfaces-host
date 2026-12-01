@@ -1,0 +1,40 @@
+{
+  "name": "graphql-service-host",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Serves a service's GraphQL schema and handlers as one Node HTTP process: a dispatch that only routes, GraphQL on Yoga, and the token check before any body is read",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json",
+    "check-siblings": "node scripts/sibling-copies.mjs check",
+    "refresh-siblings": "node scripts/sibling-copies.mjs refresh && npm install",
+    "test": "npm run check-siblings && npm run build && npm run typecheck && node --test --test-global-setup=test/support/global-setup.ts \"test/**/*.test.ts\"",
+    "test:unit": "node --test \"test/unit/*.test.ts\""
+  },
+  "dependencies": {
+    "graphql": "16.15.0",
+    "graphql-command-runner": "file:../graphql-command-runner",
+    "graphql-yoga": "6.1.1",
+    "postgres": "4.1.1"
+  },
+  "devDependencies": {
+    "@embedded-postgres/windows-x64": "18.7.0-beta.19",
+    "@types/node": "22.20.7",
+    "embedded-postgres": "18.7.0-beta.19",
+    "typescript": "6.0.3"
+  }
+}
