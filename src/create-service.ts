@@ -1,7 +1,7 @@
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import postgres from 'postgres';
-import { createCommandRunner, loadTypeDefs, type Logger } from 'graphql-command-runner';
+import { consoleLogger, createCommandRunner, loadTypeDefs, type Logger } from 'graphql-command-runner';
 import { createGraphqlSurface } from 'graphql-surface';
 import { createTokenCheck } from 'jwt-tenant-auth';
 import { loginDiscovery } from './login-discovery.ts';
@@ -33,11 +33,6 @@ export const SERVER_OPTIONS = {
   // going. server.maxConnections stays unset; that cap belongs in front of
   // the service.
 } as const satisfies http.ServerOptions;
-
-const consoleLogger: Logger = {
-  error: (message, details) => console.error(message, details ?? ''),
-  warn: (message, details) => console.warn(message, details ?? ''),
-};
 
 /** The settings were plain data that can't be served. */
 export class ServiceSettingsError extends Error {

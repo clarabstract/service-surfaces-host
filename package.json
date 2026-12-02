@@ -30,6 +30,7 @@
     "graphql-command-runner": "file:../graphql-command-runner",
     "graphql-surface": "file:../graphql-surface",
     "jwt-tenant-auth": "file:../jwt-tenant-auth",
+    "node-http-refusal": "file:../node-http-refusal",
     "postgres": "4.1.1"
   },
   "devDependencies": {

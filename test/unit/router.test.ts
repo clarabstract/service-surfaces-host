@@ -6,9 +6,9 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
-import { MAX_WAITING_REQUESTS } from 'graphql-surface';
+import { MAX_WAITING_REQUESTS } from 'node-http-refusal';
 import type { AuthenticateResult, RequestHeaders } from 'jwt-tenant-auth';
-import { createRouter, requestPath, type Mount } from '../../src/router.ts';
+import { createRouter, type Mount } from '../../src/router.ts';
 import { loginDiscovery } from '../../src/login-discovery.ts';
 import { exchange, listen, rawRequest, type Listening } from '../support/http.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
@@ -37,7 +37,7 @@ function standInAuthenticate() {
   const authenticate = async (headers: RequestHeaders): Promise<AuthenticateResult> => {
     const authorization = headers.get('authorization');
     seen.push(authorization);
-    if (authorization === 'Bearer valid') return { ok: true, caller: { userId: 'u', tenantId: 't', roles: [], scopes: [] } };
+    if (authorization === 'Bearer valid') return { ok: true, caller: { userId: 'u', tenantId: 't', roles: [], scopes: [] }, tenants: ['t'] };
     if (authorization === 'Bearer no-tenant') return { ok: false, outcome: 'notAllowed', message: 'The token lists no tenant.' };
     if (authorization === 'Bearer throws') throw new Error('issuer keys unavailable: https://issuer.example/jwks.json');
     if (authorization === 'Bearer keys-unavailable') {
@@ -61,20 +61,6 @@ function serverFor(route: ReturnType<typeof createRouter>): http.Server {
   server.on('checkContinue', route);
   return server;
 }
-
-describe('requestPath', () => {
-  it('cuts the query string and nothing else', () => {
-    assert.equal(requestPath('/graphql'), '/graphql');
-    assert.equal(requestPath('/graphql?x=1'), '/graphql');
-    assert.equal(requestPath('/graphql?'), '/graphql');
-    assert.equal(requestPath('/x?/graphql'), '/x');
-    assert.equal(requestPath('/%67raphql'), '/%67raphql');
-    assert.equal(requestPath('//graphql'), '//graphql');
-  });
-  it('routes nothing that is not origin-form', () => {
-    for (const target of ['http://127.0.0.1/graphql', 'graphql', '*', '', undefined]) assert.equal(requestPath(target), null, String(target));
-  });
-});
 
 describe('the router', () => {
   let http_: Listening;

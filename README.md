@@ -173,8 +173,8 @@ with a token.
   logged at error with the cause. A token naming a trusted issuer and a key
   that can't be fetched (jwt-tenant-auth's `IssuerKeysUnavailableError`) is
   logged at warn instead, without a stack, at most once every 30 seconds,
-  since anyone can forge one; this uses graphql-surface's
-  `logAuthenticateFailure`, so the router and the GraphQL surface share the
+  since anyone can forge one; this uses jwt-tenant-auth's
+  `logAuthenticateFailure`, so the router and every surface share the
   one limit.
 - Request and response stream errors are logged rather than left to crash
   the process.
@@ -209,9 +209,10 @@ with a token.
   instead of the answer. A request pipelined behind a refused one is never
   routed, and pipelined requests are routed one at a time, in order; at most
   8 may wait behind one not yet answered (one whose token check is still
-  running, say), and one more drops the connection at once. Details in
-  [graphql-surface's README](../graphql-surface/README.md) ("The connection
-  after a refusal", "Pipelining").
+  running, say), and one more drops the connection at once. The host and
+  every surface do this with [node-http-refusal](../node-http-refusal);
+  details there and in [graphql-surface's README](../graphql-surface/README.md)
+  ("The connection after a refusal", "Pipelining").
 - Closing the server ends the database pool.
 
 ## Tests
@@ -226,8 +227,8 @@ The siblings are installed as copies, not symlinks (`install-links=true` in
 `.npmrc`), so `graphql-surface` (and Yoga under it) and the command runner
 share one copy of `graphql` (`npm ls graphql` shows one). npm doesn't
 refresh a copy when only its files change, so after rebuilding
-`pg-tenant-guard`, `graphql-command-runner`, `jwt-tenant-auth` or
-`graphql-surface`, run `npm run refresh-siblings`. `npm test` refuses to run
+`pg-tenant-guard`, `graphql-command-runner`, `jwt-tenant-auth`,
+`node-http-refusal` or `graphql-surface`, run `npm run refresh-siblings`. `npm test` refuses to run
 against stale copies.
 
 The tests serve media-wishlist-service from its spec (copied into

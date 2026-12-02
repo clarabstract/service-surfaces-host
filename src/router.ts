@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { MASKED_MESSAGE, type Logger } from 'graphql-command-runner';
-import { closeConnectionAfterAnswer, logAuthenticateFailure, takeRequestInTurn } from 'graphql-surface';
-import type { AuthenticateResult, RequestHeaders } from 'jwt-tenant-auth';
+import { MASKED_MESSAGE, errorDetails, type Logger } from 'graphql-command-runner';
+import { logAuthenticateFailure, type Authenticate, type AuthenticateResult } from 'jwt-tenant-auth';
+import { answerAndClose, hasBody, headersOf, requestPath, takeRequestInTurn } from 'node-http-refusal';
 import type { LoginDiscovery } from './login-discovery.ts';
 
 /** A surface as the router sees it: the one path it answers, and its handler. */
@@ -10,64 +10,7 @@ export interface Mount {
   handle(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
 }
 
-/** The token check's `authenticate`. The router calls it only for requests no surface serves. */
-export type Authenticate = (headers: RequestHeaders) => Promise<AuthenticateResult>;
-
-/**
- * The path of a request target, compared exactly and case-sensitively with
- * the mounted paths: nothing is decoded or normalised, so `/%67raphql`,
- * `//graphql`, `/graphql/` and `/GRAPHQL` match nothing. Only origin-form
- * targets (starting with `/`) are routed; an absolute-form target
- * (`http://host/graphql`) or `*` gets null and so is served by no surface.
- */
-export function requestPath(target: string | undefined): string | null {
-  if (typeof target !== 'string' || target[0] !== '/') return null;
-  const query = target.indexOf('?');
-  return query === -1 ? target : target.slice(0, query);
-}
-
-function hasBody(req: IncomingMessage): boolean {
-  const length = req.headers['content-length'];
-  return req.headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
-}
-
-export function errorDetails(error: unknown): Record<string, unknown> {
-  if (!(error instanceof Error)) return { error: String(error) };
-  const out: Record<string, unknown> = { name: error.name, message: error.message, stack: error.stack };
-  const code = (error as { code?: unknown }).code;
-  if (code !== undefined) out['code'] = code;
-  if (error.cause !== undefined) out['cause'] = errorDetails(error.cause);
-  return out;
-}
-
-/** A Node request's headers as the token check reads them: by name, any case. */
-function headersOf(req: IncomingMessage): RequestHeaders {
-  return {
-    get(name: string) {
-      const value = req.headers[name.toLowerCase()];
-      if (value === undefined) return null;
-      return Array.isArray(value) ? value.join(', ') : value;
-    },
-  };
-}
-
-/** Writes a short JSON answer, then destroys the connection once it is written: nothing more is read from it. */
-function answerAndClose(req: IncomingMessage, res: ServerResponse, status: number, body: string | null, headers: Record<string, string> = {}): void {
-  closeConnectionAfterAnswer(req, res);
-  if (res.headersSent || res.writableEnded) {
-    res.destroy();
-    return;
-  }
-  const bytes = body === null ? 0 : Buffer.byteLength(body);
-  res.writeHead(status, {
-    ...(body === null ? {} : { 'content-type': 'application/json' }),
-    ...headers,
-    'content-length': String(bytes),
-    connection: 'close',
-  });
-  res.end(req.method === 'HEAD' || body === null ? undefined : body);
-}
-
+const JSON_TYPE = { 'content-type': 'application/json' };
 const INTERNAL_BODY = JSON.stringify({ message: MASKED_MESSAGE });
 
 /** Answers a generic 500 if nothing has been sent yet, or drops the connection if something has. */
@@ -82,7 +25,7 @@ function failed(req: IncomingMessage, res: ServerResponse, error: unknown, logge
     return;
   }
   try {
-    answerAndClose(req, res, 500, INTERNAL_BODY);
+    answerAndClose(req, res, 500, JSON_TYPE, INTERNAL_BODY);
   } catch {
     res.destroy();
   }
@@ -108,20 +51,20 @@ async function refuseOrNotFound(
   } catch (error) {
     // At warn and at most once per 30 s for a token whose issuer keys can't be fetched (anyone can forge one).
     logAuthenticateFailure(logger, error, { method: req.method, path: requestPath(req.url) });
-    answerAndClose(req, res, 500, INTERNAL_BODY);
+    answerAndClose(req, res, 500, JSON_TYPE, INTERNAL_BODY);
     return;
   }
   if (result?.ok === true) {
-    answerAndClose(req, res, found?.status ?? 404, null, found?.headers ?? {});
+    answerAndClose(req, res, found?.status ?? 404, found?.headers);
     return;
   }
   const status = result?.ok === false ? REFUSAL_STATUS[result.outcome] : undefined;
   if (status === undefined || typeof result.message !== 'string') {
     logger.error('authenticate returned something that is neither a caller nor a refusal');
-    answerAndClose(req, res, 500, INTERNAL_BODY);
+    answerAndClose(req, res, 500, JSON_TYPE, INTERNAL_BODY);
     return;
   }
-  answerAndClose(req, res, status, JSON.stringify({ message: result.message }), status === 401 ? { 'www-authenticate': 'Bearer' } : {});
+  answerAndClose(req, res, status, { ...JSON_TYPE, ...(status === 401 ? { 'www-authenticate': 'Bearer' } : {}) }, JSON.stringify({ message: result.message }));
 }
 
 /**
@@ -145,7 +88,7 @@ export function createRouter(options: { mounts: readonly Mount[]; discovery: Log
       }
       if (hasBody(req)) {
         // The router never reads a body: close rather than drain it.
-        answerAndClose(req, res, 200, discovery.body);
+        answerAndClose(req, res, 200, JSON_TYPE, discovery.body);
         return;
       }
       res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(discovery.body)) });
