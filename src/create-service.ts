@@ -2,11 +2,15 @@ import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import postgres from 'postgres';
 import { consoleLogger, createCommandRunner, loadTypeDefs, type Logger } from 'graphql-command-runner';
+import { createConnectSurface } from 'connect-surface';
 import { createGraphqlSurface } from 'graphql-surface';
+import { createJsonRpcSurface } from 'jsonrpc-surface';
 import { createTokenCheck } from 'jwt-tenant-auth';
+import { createMcpSurface } from 'mcp-tools-surface';
+import { createRestSurface, PATH_PREFIX as REST_PATH_PREFIX } from 'rest-surface';
 import { loginDiscovery } from './login-discovery.ts';
 import { createRouter, type Mount } from './router.ts';
-import { BUILT_SURFACES, readSettings, type DatabaseSettings, type ServiceSettings } from './settings.ts';
+import { readSettings, type DatabaseSettings, type ServiceSettings } from './settings.ts';
 
 /**
  * The Node server's options. Node's defaults leave some of these open, or
@@ -76,8 +80,9 @@ function answerClientError(error: Error & { code?: string }, socket: Duplex, log
  * Prepares a service and returns its HTTP server, not yet listening. It
  * rejects, and nothing listens, when the settings can't be served, when the
  * handlers and operations don't match one to one (or anything else the
- * command runner refuses), or when the database login could see past the
- * tenant wall. Closing the server ends the database pool.
+ * command runner refuses), when the database login could see past the
+ * tenant wall, or when a switched-on surface refuses its options. Closing the
+ * server ends the database pool.
  */
 export async function createService(settings: ServiceSettings): Promise<http.Server> {
   const { read, problems } = readSettings(settings);
@@ -90,10 +95,20 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
   const tokenCheck = createTokenCheck({ ...settings.tokenCheck, audience: read.audience, mode: read.mode });
   const typeDefs = await loadTypeDefs(settings.schemaFiles);
 
+  // Served, and pointed at by the MCP surface's challenges, only while MCP is on.
+  const discovery = read.surfacesOn.has('mcp')
+    ? loginDiscovery({ publicOrigin: read.publicOrigin, trustedIssuers: tokenCheck.trustedIssuers, serviceName: read.serviceName })
+    : null;
+
   // The runner is built whichever surfaces are off, so a handler mismatch or
-  // a reserved argument name always stops the service.
+  // a reserved argument name always stops the service. Each surface gets the
+  // same runner, token check, body limit and logger; nothing per surface
+  // comes from the service author but the Connect descriptor.
   const sql = connect(settings.database);
   const mounts: Mount[] = [];
+  let route: ReturnType<typeof createRouter>;
+  const authenticate = tokenCheck.authenticate;
+  const maxRequestBodySize = read.maxRequestBodySize;
   try {
     const runner = await createCommandRunner({
       typeDefs,
@@ -107,28 +122,40 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
       mounts.push(
         createGraphqlSurface({
           runner,
-          authenticate: tokenCheck.authenticate,
+          authenticate,
           mode: read.mode,
           ...(settings.graphql?.registeredDocuments !== undefined ? { registeredDocuments: settings.graphql.registeredDocuments } : {}),
-          maxRequestBodySize: read.maxRequestBodySize,
+          maxRequestBodySize,
           logger,
         }),
       );
     }
+    if (read.surfacesOn.has('connect')) {
+      // readSettings has refused a missing descriptor already.
+      const surface = createConnectSurface({ runner, authenticate, service: settings.connect!.service!, maxRequestBodySize, logger });
+      mounts.push({ path: surface.pathPrefix, prefix: true, handle: surface.handle });
+    }
+    if (discovery) {
+      mounts.push(
+        createMcpSurface({ runner, tokenCheck, serviceName: read.serviceName, resourceMetadataUrl: discovery.url, maxRequestBodySize, logger }),
+      );
+    }
+    if (read.surfacesOn.has('rest')) {
+      // The whole prefix, not each route: the REST surface checks the token
+      // before it looks a route up, so an unknown /api/ path is refused
+      // exactly like a known one.
+      const surface = createRestSurface({ runner, authenticate, serviceName: read.serviceName, maxRequestBodySize, logger });
+      mounts.push({ path: REST_PATH_PREFIX, prefix: true, handle: surface.handle });
+    }
+    if (read.surfacesOn.has('jsonrpc')) {
+      const surface = createJsonRpcSurface({ runner, authenticate, maxRequestBodySize, logger });
+      for (const path of surface.paths) mounts.push({ path, handle: surface.handle });
+    }
+    route = createRouter({ mounts, discovery, authenticate, logger });
   } catch (error) {
     await sql.end({ timeout: 5 });
     throw error;
   }
-
-  const notBuilt = [...read.surfacesOn].filter((name) => !BUILT_SURFACES.includes(name));
-  if (notBuilt.length) {
-    logger.warn(`surfaces switched on but not built yet, so not served: ${notBuilt.join(', ')}`);
-  }
-
-  const discovery = read.surfacesOn.has('mcp')
-    ? loginDiscovery({ publicOrigin: read.publicOrigin, trustedIssuers: tokenCheck.trustedIssuers, serviceName: read.serviceName })
-    : null;
-  const route = createRouter({ mounts, discovery, authenticate: tokenCheck.authenticate, logger });
 
   // Node refuses a headersTimeout longer than requestTimeout, and checks for
   // overdue connections no less often than the request timeout.

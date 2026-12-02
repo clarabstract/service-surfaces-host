@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readSettings, SURFACE_NAMES, type ServiceSettings } from '../../src/settings.ts';
 import { loginDiscovery } from '../../src/login-discovery.ts';
+import { MediaWishlistService } from '../fixtures/media-wishlist/gen/media_wishlist_pb.js';
 
 const base = {
   serviceName: 'media-wishlist',
@@ -10,6 +11,7 @@ const base = {
   database: 'postgres://nobody@127.0.0.1/none',
   tokenCheck: { trustedIssuers: [] },
   publicBaseUrl: 'https://wishlist.example.test',
+  connect: { service: MediaWishlistService },
 } satisfies ServiceSettings;
 
 const problemsOf = (overrides: Record<string, unknown>) => readSettings({ ...base, ...overrides } as ServiceSettings).problems;
@@ -31,6 +33,15 @@ describe('readSettings', () => {
   it('accepts all five surface names', () => {
     const { problems } = readSettings({ ...base, surfaces: { graphql: false, connect: false, mcp: false, rest: false, jsonrpc: false } });
     assert.deepEqual(problems, []);
+  });
+
+  it('refuses Connect switched on without the generated service descriptor, and needs none with it off', () => {
+    for (const connect of [undefined, {}, { service: null }, { service: { typeName: 'x' } }, { service: 'MediaWishlistService' }]) {
+      const problems = problemsOf({ connect });
+      assert.equal(problems.length, 1, JSON.stringify(connect));
+      assert.match(problems[0]!, /connect\.service must be the service descriptor.*surfaces: \{ connect: false \}/);
+    }
+    assert.deepEqual(problemsOf({ connect: undefined, surfaces: { connect: false } }), []);
   });
 
   it('refuses an unknown surface or a switch that is not a boolean', () => {
@@ -117,6 +128,7 @@ describe('loginDiscovery', () => {
   it('describes the MCP endpoint as the resource, at the RFC 9728 path for it', () => {
     const discovery = loginDiscovery({ publicOrigin: 'https://wishlist.example.test', trustedIssuers: ['https://a.example/', 'https://b.example/'], serviceName: 'media-wishlist' });
     assert.equal(discovery.path, '/.well-known/oauth-protected-resource/mcp');
+    assert.equal(discovery.url, 'https://wishlist.example.test/.well-known/oauth-protected-resource/mcp');
     assert.deepEqual(JSON.parse(discovery.body), {
       resource: 'https://wishlist.example.test/mcp',
       authorization_servers: ['https://a.example/', 'https://b.example/'],

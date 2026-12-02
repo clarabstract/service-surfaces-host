@@ -1,5 +1,5 @@
 // The host installs its sibling packages as copies (install-links=true in
-// .npmrc), so that graphql-surface (with graphql-yoga under it) and
+// .npmrc), so that every surface and
 // graphql-command-runner share one copy of graphql. npm doesn't refresh a copied directory dependency when only its
 // files change, so:
 //   node scripts/sibling-copies.mjs check    fails if a copy differs from the sibling's dist
@@ -10,7 +10,18 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SIBLINGS = ['graphql-command-runner', 'pg-tenant-guard', 'jwt-tenant-auth', 'graphql-surface', 'node-http-refusal'];
+const SIBLINGS = [
+  'graphql-command-runner',
+  'pg-tenant-guard',
+  'jwt-tenant-auth',
+  'node-http-refusal',
+  'graphql-input-json-schema',
+  'graphql-surface',
+  'connect-surface',
+  'mcp-tools-surface',
+  'rest-surface',
+  'jsonrpc-surface',
+];
 
 function digest(dir) {
   if (!existsSync(dir)) return null;

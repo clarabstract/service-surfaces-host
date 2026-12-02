@@ -2,10 +2,10 @@
   "name": "service-surfaces-host",
   "version": "0.1.0",
   "private": true,
-  "description": "Starts a service as one Node HTTP process from its GraphQL schema, handlers and settings: builds the token check, the command runner and each switched-on surface, serves the login discovery document, and only routes",
+  "description": "Starts a service as one Node HTTP process from its GraphQL schema, handlers and settings: builds the token check, the command runner and each switched-on surface (GraphQL, Connect, MCP, REST, JSON-RPC), serves the login discovery document, and only routes",
   "type": "module",
   "engines": {
-    "node": ">=22.15"
+    "node": ">=22.18"
   },
   "exports": {
     ".": {
@@ -23,19 +23,29 @@
     "check-siblings": "node scripts/sibling-copies.mjs check",
     "refresh-siblings": "node scripts/sibling-copies.mjs refresh && npm install",
     "test": "npm run check-siblings && npm run build && npm run typecheck && node --test --test-global-setup=test/support/global-setup.ts \"test/**/*.test.ts\"",
-    "test:unit": "node --test \"test/unit/*.test.ts\""
+    "test:unit": "node --test \"test/unit/*.test.ts\"",
+    "contract:fixture": "connect-surface-contract --schema test/fixtures/media-wishlist/framework.graphql --schema test/fixtures/media-wishlist/schema.graphql --package media_wishlist.v1 --service MediaWishlistService --out test/fixtures/media-wishlist/proto/media_wishlist.proto && cd test/fixtures/media-wishlist && buf generate"
   },
   "dependencies": {
+    "connect-surface": "file:../connect-surface",
     "graphql": "16.15.0",
     "graphql-command-runner": "file:../graphql-command-runner",
+    "graphql-input-json-schema": "file:../graphql-input-json-schema",
     "graphql-surface": "file:../graphql-surface",
+    "jsonrpc-surface": "file:../jsonrpc-surface",
     "jwt-tenant-auth": "file:../jwt-tenant-auth",
+    "mcp-tools-surface": "file:../mcp-tools-surface",
     "node-http-refusal": "file:../node-http-refusal",
-    "postgres": "4.1.1"
+    "postgres": "4.1.1",
+    "rest-surface": "file:../rest-surface"
   },
   "devDependencies": {
+    "@bufbuild/buf": "1.75.0",
+    "@bufbuild/protobuf": "2.17.0",
+    "@bufbuild/protoc-gen-es": "2.17.0",
     "@embedded-postgres/windows-x64": "18.7.0-beta.19",
     "@types/node": "22.20.7",
+    "@wundergraph/protographic": "0.25.0",
     "embedded-postgres": "18.7.0-beta.19",
     "typescript": "6.0.3"
   }

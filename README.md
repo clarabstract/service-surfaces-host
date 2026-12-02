@@ -6,15 +6,24 @@
 > in unattended sessions from a brief; no human has read the code. It has
 > tests through real HTTP and raw sockets, with real tokens, against a real
 > PostgreSQL 18, but treat it as unaudited: a routing or setup mistake here
-> can serve operations without a token check. Only the GraphQL surface is
-> built. Details in [AI-DECLARATION.md](AI-DECLARATION.md).
+> can serve operations without a token check. Details in
+> [AI-DECLARATION.md](AI-DECLARATION.md).
 
 Starts a service as one Node HTTP process from its GraphQL schema, its
 handlers and its settings. It builds the Postgres pool, the
 [command runner](../graphql-command-runner), the
-[token check](../jwt-tenant-auth) and each surface that is switched on, and
-returns a Node `http.Server` whose request listener only routes. It runs no
-operations, serves no surface and verifies no tokens itself.
+[token check](../jwt-tenant-auth) and each surface that is switched on
+([GraphQL](../graphql-surface), [Connect](../connect-surface),
+[MCP](../mcp-tools-surface), [REST](../rest-surface),
+[JSON-RPC](../jsonrpc-surface)), and returns a Node `http.Server` whose
+request listener only routes. It runs no operations, serves no surface and
+verifies no tokens itself.
+
+A service author writes the GraphQL schema, the entity specs, one handler
+per operation and the settings below, and gets every operation on all five
+surfaces. The only thing any surface needs beyond that is Connect's
+generated service descriptor, which comes from the same schema at build
+time ([below](#the-connect-descriptor)).
 
 A service depends on this package alone: it re-exports what a handler needs
 (`Handler`, `HandlerContext`, `declaredError`, `badInput`, `newId`, `newWireId`,
@@ -26,6 +35,7 @@ one with.
 
 ```ts
 import { createService } from 'service-surfaces-host';
+import { MediaWishlistService } from './gen/media_wishlist_pb.js'; // buf generate's output; see "The Connect descriptor"
 
 const server = await createService({
   serviceName: 'media-wishlist',                  // scopes: media-wishlist:read, media-wishlist:write
@@ -37,6 +47,8 @@ const server = await createService({
   },
   publicBaseUrl: 'https://wishlist.example.org',  // tokens must name https://wishlist.example.org/mcp as their audience
   graphql: { registeredDocuments },
+  connect: { service: MediaWishlistService },
+  // surfaces: { jsonrpc: false },                // every surface is on unless switched off
   // mode: 'development',                         // production unless exactly 'development' or 'test'
 });
 server.listen(8080);
@@ -58,6 +70,7 @@ interface ServiceSettings {
   publicBaseUrl: string;                          // an origin, no path: https; http on loopback only in development or test
   surfaces?: Partial<Record<SurfaceName, boolean>>; // false switches one off; all on by default
   graphql?: { registeredDocuments?: Readonly<Record<string, string>> };
+  connect?: { service?: DescService };            // the generated service descriptor; required while Connect is on
   maxRequestBodySize?: number;                    // bytes, every surface; 1 MiB by default
   requestTimeoutSeconds?: number;                 // seconds a request may take to arrive in full; more than 0 and at most 3600 (one hour); 30 by default
   logger?: { error(message, details?): void; warn(message, details?): void }; // console by default
@@ -65,7 +78,9 @@ interface ServiceSettings {
 ```
 
 Each surface that takes settings of its own gets its own optional key, as
-`graphql` does.
+`graphql` and `connect` do. `maxRequestBodySize` and `requestTimeoutSeconds`
+apply to every surface alike. The JSON-RPC batch cap is not a setting: the
+surface's default of 20 calls applies.
 
 **One mode.** `mode` is read once, from the settings only (never from
 `NODE_ENV` or any other environment variable), and the same value goes to
@@ -83,10 +98,52 @@ token for the bare origin is refused.
 
 **The tenant header** is `Tenant-Id`, fixed. `X-Tenant-Id` is ignored.
 
-**Surfaces not built yet:** `connect`, `mcp`, `rest` and `jsonrpc`. Their
-switches are accepted and are on by default, but nothing is mounted for
-them: their paths answer 404, and `createService` logs a warning naming
-each one that is on. Only `graphql` is served.
+## The surfaces and their addresses
+
+Every surface is on by default. `surfaces: { <name>: false }` switches one
+off for the service: nothing is mounted for it, so its addresses answer
+exactly like a path no surface serves (401 without a token, 404 with one),
+and the runner is still built, so its checks still stop a broken service.
+
+| Surface | Name | Address | Routed by |
+| --- | --- | --- | --- |
+| GraphQL | `graphql` | `/graphql` | exact path |
+| Connect | `connect` | `/<package>.<Service>/<Method>`, such as `/media_wishlist.v1.MediaWishlistService/AddItem` | prefix `/<package>.<Service>/` |
+| MCP | `mcp` | `/mcp` (and the login discovery document at `/.well-known/oauth-protected-resource/mcp`) | exact path |
+| REST | `rest` | `/api/<operation>`, and the OpenAPI document at `/api/openapi.json` | prefix `/api/` |
+| JSON-RPC | `jsonrpc` | `/jsonrpc` | exact path |
+
+Connect and REST get every path under their prefix, known or not, because
+each checks the token before it looks the method or route up: a caller
+without a token gets the same 401 for `/api/addItem` and `/api/nothing`, so
+it can't learn which operations exist. Each surface's own README says what
+it answers. The router refuses to start (`TypeError`) if two mounts would
+claim the same path.
+
+Switching MCP off also stops the login discovery document being served.
+
+## The Connect descriptor
+
+Connect needs the service's protobuf contract, written from the schema at
+build time by connect-surface's generator and turned into code by `buf
+generate`, as [connect-surface's README](../connect-surface/README.md)
+("Writing the contract") describes. Commit the `.proto`, its lock file and
+the generated code, and hand the host the generated service descriptor:
+
+```ts
+import { MediaWishlistService } from './gen/media_wishlist_pb.js';
+await createService({ ...settings, connect: { service: MediaWishlistService } });
+```
+
+The service needs `@bufbuild/protobuf` (2.17.0), which the generated code
+imports. With Connect on and no descriptor, `createService` refuses to start
+(`ServiceSettingsError`, naming `connect.service` and the switch); a service
+that doesn't want Connect switches it off with `surfaces: { connect: false }`
+and needs none. A descriptor that no longer matches the schema stops the
+service too (connect-surface's `TypeError`): write the contract again.
+
+`test/fixtures/media-wishlist` does this for the tests: `npm run
+contract:fixture` writes its `proto/` and `gen/` again after a schema change.
 
 ## Refusing to start
 
@@ -98,7 +155,7 @@ each one that is on. Only `graphql` is served.
   an `authenticate` setting (the host builds the one token check itself), or
   a setting the host sets itself or that is set once for the service:
   `tokenCheck.audience`, `tokenCheck.mode`, `tokenCheck.tenantHeader`,
-  `graphql.mode`;
+  `graphql.mode`; or Connect on with no `connect.service`;
 - `createTokenCheck` refuses the token check settings (`TypeError`);
 - the command runner refuses the service (`ServiceDefinitionError`): the
   operations and handlers don't match one to one (every mismatch named), an
@@ -109,8 +166,9 @@ each one that is on. Only `graphql` is served.
   off, so these stop the service even with every surface off;
 - the tenant wall check fails (`TenantWallError`): a tenant table that
   isn't walled off, or a login that could see past the wall;
-- the GraphQL surface refuses its settings (`TypeError`), such as a
-  registered document that isn't valid.
+- a surface refuses its options (`TypeError`): a registered GraphQL
+  document that isn't valid, a Connect descriptor that doesn't match the
+  schema, an argument REST or MCP can't describe as JSON Schema.
 
 Any pool it opened is ended first.
 
@@ -120,20 +178,22 @@ It only routes, and never reads a body:
 
 | Request | Answer |
 | --- | --- |
-| `/graphql`, with GraphQL on | the GraphQL surface (`graphql-surface`), which checks the token before reading the body |
+| a surface's address (table above), with that surface on | the surface, which checks the token before reading the body |
 | GET or HEAD `/.well-known/oauth-protected-resource/mcp`, with MCP on | the login discovery document, without a token |
 | anything else (another path or method, a surface switched off, `*`), without a valid token | 401, `WWW-Authenticate: Bearer`, `{"message":"A valid bearer token is required."}` |
 | the same with a valid token | 404, empty (405 with `Allow: GET, HEAD` for another method at the discovery path) |
 
 So only the login discovery document is served without a token; every other
-request is refused alike, whatever it names. The router checks the token
+request is refused, by its surface or by the router, the same within each
+whatever it names. The router checks the token
 itself (with the one token check) only for requests no surface serves; the
 token check's other refusals are 403 or 400 with its message, and a fault of
 the token check itself a masked 500. Every one of these answers carries
 `Connection: close`.
 
-Paths are compared exactly and case-sensitively, after cutting the query
-string and nothing else: nothing is decoded or normalised. So `/graphql/`,
+Paths are compared exactly and case-sensitively (a prefix by its exact
+leading characters), after cutting the query string and nothing else:
+nothing is decoded or normalised. So `/graphql/`,
 `/graphql/x`, `/GRAPHQL`, `/%67raphql`, `//graphql`, `/./graphql`,
 `/x/../graphql` and `/graphql;a=b` are served by no surface. Nor is a
 target that isn't origin-form (an absolute `http://host/graphql`, or `*`).
@@ -155,9 +215,9 @@ without a token:
 ```
 
 `authorization_servers` is the token check's `trustedIssuers`, as given.
-The MCP surface itself, and its 401 challenge pointing here, aren't built
-yet, so for now the document names an endpoint that answers 401, or 404
-with a token.
+The MCP surface's 401 and 403 challenges point at the document's absolute
+address at `publicBaseUrl` (`resource_metadata="https://wishlist.example.org/.well-known/oauth-protected-resource/mcp"`),
+whatever the request's host or forwarded headers say.
 
 ## Failures outside an operation
 
@@ -200,8 +260,8 @@ with a token.
 - **`Expect: 100-continue`:** Node answers `100 Continue` before any
   handler runs unless the server listens for `checkContinue`, which invites
   a caller without a token to send its body. The host listens and routes
-  the request as usual. The GraphQL surface sends `100 Continue` after its
-  token check; the router never sends one. A refused request gets its
+  the request as usual. Each surface sends `100 Continue` after its token
+  check and its checks of the headers; the router never sends one. A refused request gets its
   answer and no `100 Continue`.
 - **After a refusal** (any answer with `Connection: close`) the connection
   is destroyed as soon as the answer is flushed, by the host and the surface
@@ -224,18 +284,22 @@ npm run test:unit
 ```
 
 The siblings are installed as copies, not symlinks (`install-links=true` in
-`.npmrc`), so `graphql-surface` (and Yoga under it) and the command runner
+`.npmrc`), so every surface (Yoga under graphql-surface included) and the command runner
 share one copy of `graphql` (`npm ls graphql` shows one). npm doesn't
 refresh a copy when only its files change, so after rebuilding
 `pg-tenant-guard`, `graphql-command-runner`, `jwt-tenant-auth`,
-`node-http-refusal` or `graphql-surface`, run `npm run refresh-siblings`. `npm test` refuses to run
-against stale copies.
+`node-http-refusal`, `graphql-input-json-schema` or any surface, run
+`npm run refresh-siblings`. `npm test` refuses to run against stale copies.
+The contract generator (`@wundergraph/protographic`), `buf` and
+`protoc-gen-es` are dev dependencies, for `npm run contract:fixture` only.
 
 The tests serve media-wishlist-service from its spec (copied into
 `test/fixtures/media-wishlist`: `schema.graphql`, `framework.graphql`,
 `entities/item.yaml`; refresh them by hand when the spec changes) with a
 hand-written item table (`item.sql`) and real handlers for its six
-operations. Tokens come from jwt-tenant-auth's local issuer. The production
+operations, and its generated Connect contract (`proto/`, `gen/`).
+`test/db/surfaces.db.test.ts` calls the same query and mutation over all
+five surfaces and checks the host's part in each surface's refusals. Tokens come from jwt-tenant-auth's local issuer. The production
 tests give it an https name (`test/support/https-issuer.ts`): its tokens
 carry that issuer, and a stand-in `fetch` for the token check answers the
 https key URL from the local issuer; keys and signatures are real. One embedded

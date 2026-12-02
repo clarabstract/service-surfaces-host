@@ -101,3 +101,10 @@ export const handlers: Record<string, Handler> = {
   markItemObtaining,
   markItemObtained,
 };
+
+/**
+ * The Connect service descriptor, from the contract connect-surface's
+ * generator wrote (`proto/`) and `buf generate` turned into code (`gen/`):
+ * `npm run contract:fixture` writes both again after a schema change.
+ */
+export { MediaWishlistService } from './gen/media_wishlist_pb.js';

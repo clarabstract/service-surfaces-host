@@ -1,14 +1,12 @@
 import type postgres from 'postgres';
 import type { Handler, Logger } from 'graphql-command-runner';
 import { runModeOf, type RunMode, type TokenCheckSettings } from 'jwt-tenant-auth';
+import type { ConnectSurfaceOptions } from 'connect-surface';
 import { MCP_PATH } from './login-discovery.ts';
 
 /** The five surfaces a service serves by default. */
 export const SURFACE_NAMES = ['graphql', 'connect', 'mcp', 'rest', 'jsonrpc'] as const;
 export type SurfaceName = (typeof SURFACE_NAMES)[number];
-
-/** The surfaces this version of the host can mount. The others answer 404 even when switched on. */
-export const BUILT_SURFACES: readonly SurfaceName[] = ['graphql'];
 
 export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 
@@ -29,6 +27,17 @@ export type ServiceTokenCheckSettings = Omit<TokenCheckSettings, 'audience' | 'm
 export interface GraphqlSettings {
   /** Registered documents, by ID. Outside development mode only these run. */
   registeredDocuments?: Readonly<Record<string, string>>;
+}
+
+/** Settings only the Connect surface reads. */
+export interface ConnectSettings {
+  /**
+   * The service descriptor `buf generate` wrote from the service's protobuf
+   * contract (connect-surface's `connect-surface-contract`), such as
+   * `MediaWishlistService` from `gen/media_wishlist_pb.js`. Required while
+   * Connect is on.
+   */
+  service?: ConnectSurfaceOptions['service'];
 }
 
 export interface ServiceSettings {
@@ -61,6 +70,7 @@ export interface ServiceSettings {
   /** Switch a surface off with `false`. Every surface is on when left out. */
   surfaces?: Readonly<Partial<Record<SurfaceName, boolean>>>;
   graphql?: GraphqlSettings;
+  connect?: ConnectSettings;
   /** The largest request body any surface accepts, in bytes. 1 MiB by default. */
   maxRequestBodySize?: number;
   /**
@@ -169,6 +179,14 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
     problems.push('tokenCheck must be the token check settings: trustedIssuers');
   }
   misplacedSettings(settings, problems);
+  if (surfacesOn.has('connect')) {
+    const service = (settings.connect as ConnectSettings | undefined)?.service as { kind?: unknown; typeName?: unknown } | undefined;
+    if (service === null || typeof service !== 'object' || service.kind !== 'service' || typeof service.typeName !== 'string') {
+      problems.push(
+        'connect.service must be the service descriptor buf generate wrote from the contract connect-surface-contract writes (see the README), or switch Connect off with surfaces: { connect: false }',
+      );
+    }
+  }
   if ('authenticate' in settings) {
     problems.push('authenticate is not a setting: the host builds the token check from tokenCheck');
   }

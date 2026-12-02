@@ -4,10 +4,30 @@ import { logAuthenticateFailure, type Authenticate, type AuthenticateResult } fr
 import { answerAndClose, hasBody, headersOf, requestPath, takeRequestInTurn } from 'node-http-refusal';
 import type { LoginDiscovery } from './login-discovery.ts';
 
-/** A surface as the router sees it: the one path it answers, and its handler. */
+/**
+ * A surface as the router sees it: the path it answers and its handler. With
+ * `prefix`, it answers every path that starts with `path` (which then ends
+ * with `/`), and checks the token before telling them apart, so a caller
+ * without one can't learn which of them exist.
+ */
 export interface Mount {
   readonly path: string;
+  readonly prefix?: boolean;
   handle(req: IncomingMessage, res: ServerResponse): void | Promise<void>;
+}
+
+/** Two mounts, or a mount and the discovery document, that would claim the same path. */
+function overlaps(mounts: readonly Mount[], discovery: LoginDiscovery | null): string[] {
+  const claims = (mount: Mount, path: string) => (mount.prefix ? path.startsWith(mount.path) : path === mount.path);
+  const problems: string[] = [];
+  for (const [i, mount] of mounts.entries()) {
+    if (mount.prefix && !mount.path.endsWith('/')) problems.push(`the prefix ${mount.path} must end with /`);
+    if (discovery && claims(mount, discovery.path)) problems.push(`${mount.path} would take the login discovery document's path`);
+    for (const other of mounts.slice(i + 1)) {
+      if (claims(mount, other.path) || claims(other, mount.path)) problems.push(`${mount.path} and ${other.path} overlap`);
+    }
+  }
+  return problems;
 }
 
 const JSON_TYPE = { 'content-type': 'application/json' };
@@ -70,7 +90,7 @@ async function refuseOrNotFound(
 /**
  * The request listener, for both `request` and `checkContinue`. It only
  * routes: the login discovery document (GET or HEAD, the one thing served
- * without a token), each switched-on surface by its exact path, and for
+ * without a token), each switched-on surface by its exact path or prefix, and for
  * anything else the token check's refusal, or a 404 with a valid token. It
  * reads no body, sends no `100 Continue` (a surface does, once it has
  * checked the token) and takes each request on a connection in turn, none
@@ -78,7 +98,11 @@ async function refuseOrNotFound(
  */
 export function createRouter(options: { mounts: readonly Mount[]; discovery: LoginDiscovery | null; authenticate: Authenticate; logger: Logger }) {
   const { discovery, authenticate, logger } = options;
-  const mounts = new Map<string, Mount>(options.mounts.map((mount) => [mount.path, mount]));
+  const problems = overlaps(options.mounts, discovery);
+  if (problems.length) throw new TypeError(`The router can't route these surfaces: ${problems.join('; ')}`);
+  const exact = new Map<string, Mount>(options.mounts.filter((mount) => !mount.prefix).map((mount) => [mount.path, mount]));
+  const prefixed = options.mounts.filter((mount) => mount.prefix);
+  const mountFor = (path: string) => exact.get(path) ?? prefixed.find((mount) => path.startsWith(mount.path));
 
   function dispatch(req: IncomingMessage, res: ServerResponse): void | Promise<void> {
     const path = requestPath(req.url);
@@ -95,7 +119,7 @@ export function createRouter(options: { mounts: readonly Mount[]; discovery: Log
       res.end(req.method === 'HEAD' ? undefined : discovery.body);
       return;
     }
-    const mount = path === null ? undefined : mounts.get(path);
+    const mount = path === null ? undefined : mountFor(path);
     if (!mount) return refuseOrNotFound(req, res, authenticate, logger);
     return mount.handle(req, res);
   }

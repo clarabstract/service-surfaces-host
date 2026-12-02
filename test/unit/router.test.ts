@@ -62,6 +62,26 @@ function serverFor(route: ReturnType<typeof createRouter>): http.Server {
   return server;
 }
 
+describe("the router's table of mounts", () => {
+  const route = (mounts: Mount[]) => () =>
+    createRouter({
+      mounts,
+      discovery: loginDiscovery({ publicOrigin: 'https://x.example', trustedIssuers: [], serviceName: 's' }),
+      authenticate: standInAuthenticate().authenticate,
+      logger: memoryLogger(),
+    });
+  const mount = (path: string, prefix = false): Mount => ({ ...recordingMount(path, []), prefix });
+
+  it('refuses mounts that would claim the same path, a prefix not ending in /, and one over the discovery document', () => {
+    assert.throws(route([mount('/graphql'), mount('/graphql')]), /\/graphql and \/graphql overlap/);
+    assert.throws(route([mount('/api/', true), mount('/api/items')]), /overlap/);
+    assert.throws(route([mount('/api/', true), mount('/api/x/', true)]), /overlap/);
+    assert.throws(route([mount('/api', true)]), /must end with \//);
+    assert.throws(route([mount('/.well-known/', true)]), /login discovery/);
+    assert.doesNotThrow(route([mount('/graphql'), mount('/api/', true), mount('/mcp'), mount('/jsonrpc'), mount('/media_wishlist.v1.MediaWishlistService/', true)]));
+  });
+});
+
 describe('the router', () => {
   let http_: Listening;
   const seen: string[] = [];
@@ -90,7 +110,8 @@ describe('the router', () => {
         throw new Error('secret detail after headers');
       },
     };
-    const route = createRouter({ mounts: [recordingMount('/graphql', seen), throwsSync, rejects, rejectsAfterHeaders], discovery, authenticate: auth.authenticate, logger });
+    const prefixed: Mount = { ...recordingMount('/svc.v1.Svc/', seen), prefix: true };
+    const route = createRouter({ mounts: [recordingMount('/graphql', seen), prefixed, throwsSync, rejects, rejectsAfterHeaders], discovery, authenticate: auth.authenticate, logger });
     http_ = await listen(serverFor(route));
   });
   after(async () => {
@@ -115,8 +136,23 @@ describe('the router', () => {
     assert.equal(auth.seen.length, checks, 'the router checked no token for a mounted path');
   });
 
+  it('sends every path under a prefix to its surface, and leaves the token to it', async () => {
+    const checks = auth.seen.length;
+    for (const target of ['/svc.v1.Svc/', '/svc.v1.Svc/Method', '/svc.v1.Svc/NoSuchMethod?x=1', '/svc.v1.Svc/a/b', '/svc.v1.Svc//x']) {
+      const result = await get(target, 'POST');
+      assert.equal(result.status, 200, target);
+      assert.equal(result.reached, target, target);
+    }
+    assert.equal(auth.seen.length, checks, 'the router checked no token for a mounted prefix');
+  });
+
   const unserved = [
     '/',
+    '/svc.v1.Svc',
+    '/SVC.v1.Svc/Method',
+    '/x/svc.v1.Svc/Method',
+    '/svc.v1.Svc%2FMethod',
+    '/%73vc.v1.Svc/Method',
     '/graphql/',
     '/graphql/x',
     '/graphqlx',

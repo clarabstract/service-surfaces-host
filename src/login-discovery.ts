@@ -1,13 +1,16 @@
 // OAuth 2.0 Protected Resource Metadata (RFC 9728) for the MCP endpoint, so
 // an MCP client can find out where to log in. It is the one thing the
 // service serves without a token.
+import { MCP_PATH } from 'mcp-tools-surface';
 
-export const MCP_PATH = '/mcp';
+export { MCP_PATH };
 const WELL_KNOWN = '/.well-known/oauth-protected-resource';
 
 export interface LoginDiscovery {
   /** The request path the document is served at. */
   readonly path: string;
+  /** The document's absolute address, at the public origin: what the MCP surface's challenges point at. */
+  readonly url: string;
   /** The document's JSON text. */
   readonly body: string;
 }
@@ -25,5 +28,6 @@ export function loginDiscovery(options: { publicOrigin: string; trustedIssuers: 
     scopes_supported: [`${options.serviceName}:read`, `${options.serviceName}:write`],
     bearer_methods_supported: ['header'],
   };
-  return { path: `${WELL_KNOWN}${MCP_PATH}`, body: JSON.stringify(document) };
+  const path = `${WELL_KNOWN}${MCP_PATH}`;
+  return { path, url: `${options.publicOrigin}${path}`, body: JSON.stringify(document) };
 }

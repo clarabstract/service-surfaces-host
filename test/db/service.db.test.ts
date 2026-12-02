@@ -21,70 +21,12 @@ import {
   type ServiceSettings,
 } from '../../src/index.ts';
 import { SERVER_OPTIONS } from '../../src/create-service.ts';
-import { SCHEMA_FILES, SERVICE_NAME, handlers, itemTableSql } from '../fixtures/media-wishlist/service.ts';
+import { SCHEMA_FILES, handlers, itemTableSql } from '../fixtures/media-wishlist/service.ts';
 import { createTestDatabase, PACKAGE_ROOT, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { byId, chunk, exchange, listen, post, rawRequest, requestHead, type Listening } from '../support/http.ts';
 import { httpsIssuer, keysFetch, type HttpsIssuer } from '../support/https-issuer.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
-
-const PUBLIC_BASE_URL = 'https://wishlist.example.test';
-/** The service's one audience: its MCP endpoint's address. */
-const AUDIENCE = `${PUBLIC_BASE_URL}/mcp`;
-const READ = `${SERVICE_NAME}:read`;
-const WRITE = `${SERVICE_NAME}:write`;
-const DISCOVERY_PATH = '/.well-known/oauth-protected-resource/mcp';
-
-const ITEM = 'id title kind status';
-const DOCUMENTS = {
-  'add-item-v1': `mutation AddItem($title: String!, $kind: ItemKind!) {
-    addItem(title: $title, kind: $kind) { item { ${ITEM} } errors { __typename ... on Error { message } ... on TitleTaken { item { ${ITEM} } } } }
-  }`,
-  'items-v1': `query Items($statuses: [ItemStatus!], $first: Int, $after: Cursor) {
-    items(statuses: $statuses, first: $first, after: $after) { items { ${ITEM} } next }
-  }`,
-  'remove-item-v1': `mutation RemoveItem($id: ID!) { removeItem(id: $id) { id errors { __typename ... on Error { message } } } }`,
-  'mark-searching-v1': `mutation MarkSearching($id: ID!) { markItemSearching(id: $id) { item { ${ITEM} } errors { __typename ... on Error { message } } } }`,
-  'mark-obtaining-v1': `mutation MarkObtaining($id: ID!) { markItemObtaining(id: $id) { item { ${ITEM} } errors { __typename ... on Error { message } } } }`,
-  'mark-obtained-v1': `mutation MarkObtained($id: ID!) { markItemObtained(id: $id) { item { ${ITEM} } errors { __typename ... on Error { message } } } }`,
-};
-
-interface TokenRequest {
-  tenants: Record<string, string[]>;
-  defaultTenant?: string;
-  scopes?: string[];
-  audience?: string;
-  expiresIn?: number;
-  userId?: string;
-}
-
-/** A token from the issuer for this service's audience, with both scopes unless told otherwise. */
-function tokens(issuer: Pick<LocalIssuer, 'issueToken'>) {
-  return (request: TokenRequest) =>
-    issuer.issueToken({
-      audience: request.audience ?? AUDIENCE,
-      userId: request.userId ?? newWireId(),
-      tenants: request.tenants,
-      scopes: request.scopes ?? [READ, WRITE],
-      ...(request.defaultTenant ? { defaultTenant: request.defaultTenant } : {}),
-      ...(request.expiresIn !== undefined ? { expiresIn: request.expiresIn } : {}),
-    });
-}
-
-/** Settings in test mode, which lets the token check list the local issuer (plain http on loopback). */
-function settingsFor(db: TestDatabase, issuer: LocalIssuer, overrides: Partial<ServiceSettings> = {}): ServiceSettings {
-  return {
-    serviceName: SERVICE_NAME,
-    mode: 'test',
-    schemaFiles: SCHEMA_FILES,
-    handlers,
-    database: { url: db.url(ROLES.service), max: 8 },
-    tokenCheck: { trustedIssuers: [issuer.trustedIssuer] },
-    publicBaseUrl: PUBLIC_BASE_URL,
-    graphql: { registeredDocuments: DOCUMENTS },
-    logger: memoryLogger(),
-    ...overrides,
-  };
-}
+import { AUDIENCE, DISCOVERY_PATH, DOCUMENTS, PUBLIC_BASE_URL, READ, WRITE, settingsFor, tokens } from '../support/service-settings.ts';
 
 /** The same settings with no mode at all, so production, and the issuers behind https names. */
 function productionSettingsFor(db: TestDatabase, trusted: readonly HttpsIssuer[], all: readonly HttpsIssuer[], overrides: Partial<ServiceSettings> = {}): ServiceSettings {
@@ -446,7 +388,8 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     });
   });
 
-  const elsewhere = ['/', '/mcp', '/connect', '/rest', '/jsonrpc', '/health', '/graphql/', '/GRAPHQL', '/.well-known/oauth-protected-resource', '/.well-known/openid-configuration'];
+  // Every surface is on here; none of these is any surface's address.
+  const elsewhere = ['/', '/mcp/', '/connect', '/api', '/rest', '/jsonrpc/', '/health', '/graphql/', '/GRAPHQL', '/.well-known/oauth-protected-resource', '/.well-known/openid-configuration'];
 
   it('serves nothing else without a token: every other request is refused as unauthenticated, whatever it names', async () => {
     assert.equal((await post(http_.url, undefined, byId('items-v1'))).status, 401);
@@ -678,13 +621,6 @@ describe('switching surfaces off', () => {
     } finally {
       await http_.close();
     }
-  });
-
-  it('warns at startup about surfaces switched on that are not built yet', async () => {
-    const logger = memoryLogger();
-    const server = await createService(settingsFor(db, issuer, { logger, surfaces: { rest: false } }));
-    server.close();
-    assert.ok(logger.entries.some((e) => e.level === 'warn' && e.message.endsWith('not served: connect, mcp, jsonrpc')));
   });
 });
 
