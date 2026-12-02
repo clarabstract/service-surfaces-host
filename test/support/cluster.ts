@@ -24,8 +24,6 @@ export const ROLES = {
 const ROLES_SQL = `
 CREATE ROLE ${ROLES.owner} LOGIN PASSWORD '${ROLES.owner}' NOSUPERUSER NOBYPASSRLS;
 CREATE ROLE ${ROLES.service} LOGIN PASSWORD '${ROLES.service}' NOSUPERUSER NOBYPASSRLS;
--- As pg-tenant-guard's wall check requires of a service's login: nothing it runs outside a transaction the guard opened can write.
-ALTER ROLE ${ROLES.service} SET default_transaction_read_only = on;
 `;
 
 interface ClusterInfo {
@@ -184,8 +182,6 @@ export async function createTestDatabase(label: string): Promise<TestDatabase> {
   const admin = su('postgres');
   try {
     await admin.unsafe(`create database ${name} owner ${ROLES.owner}`);
-    // As pg-tenant-guard's wall check requires of a service's database: TEMP is granted to PUBLIC by default.
-    await admin.unsafe(`revoke temporary on database ${name} from public`);
   } finally {
     await admin.end();
   }

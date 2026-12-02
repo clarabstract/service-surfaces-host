@@ -106,8 +106,7 @@ each one that is on. Only `graphql` is served.
   rest of the runner's checks. The runner is built whichever surfaces are
   off, so these stop the service even with every surface off;
 - the tenant wall check fails (`TenantWallError`): a tenant table that
-  isn't walled off, a login that could see past the wall, or a login that
-  isn't read-only by default (`ALTER ROLE <login> SET default_transaction_read_only = on`);
+  isn't walled off, or a login that could see past the wall;
 - the GraphQL surface refuses its settings (`TypeError`), such as a
   registered document that isn't valid.
 
