@@ -2,7 +2,7 @@ import type postgres from 'postgres';
 import type { Handler, Logger } from 'graphql-command-runner';
 import { runModeOf, type RunMode, type TokenCheckSettings } from 'jwt-tenant-auth';
 import type { ConnectSurfaceOptions } from 'connect-surface';
-import { readMaxRequestBodySize } from 'node-http-refusal';
+import { DEFAULT_MAX_REQUEST_BODY_SIZE, isBodySizeLimit } from 'node-http-refusal';
 import { MCP_PATH } from './login-discovery.ts';
 
 /** The five surfaces a service serves by default. */
@@ -193,7 +193,8 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
     }
   }
 
-  const maxRequestBodySize = readMaxRequestBodySize(settings.maxRequestBodySize, problems);
+  const maxRequestBodySize = settings.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
+  if (!isBodySizeLimit(maxRequestBodySize)) problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
   const requestTimeoutSeconds = settings.requestTimeoutSeconds ?? DEFAULT_REQUEST_TIMEOUT_SECONDS;
   if (typeof requestTimeoutSeconds !== 'number' || !Number.isFinite(requestTimeoutSeconds) || requestTimeoutSeconds <= 0 || requestTimeoutSeconds > 3600) {
     problems.push('requestTimeoutSeconds must be a positive number of seconds, at most 3600 (one hour)');
