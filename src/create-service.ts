@@ -9,7 +9,7 @@ import { loginDiscovery } from './login-discovery.ts';
 import { createRouter, type Mount } from './router.ts';
 import { BUILT_SURFACES, readSettings, type DatabaseSettings, type ServiceSettings } from './settings.ts';
 
-/** A request whose body hasn't fully arrived by then is dropped (Node's default is 300 s). */
+/** The default for `requestTimeoutSeconds`, in ms: a request whose body hasn't fully arrived by then is dropped (Node's default is 300 s). */
 export const REQUEST_TIMEOUT_MS = 30_000;
 
 /**
@@ -147,7 +147,18 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
     : null;
   const route = createRouter({ mounts, discovery, authenticate: tokenCheck.authenticate, logger });
 
-  const server = http.createServer({ ...SERVER_OPTIONS }, route);
+  // Node refuses a headersTimeout longer than requestTimeout, and checks for
+  // overdue connections no less often than the request timeout.
+  const requestTimeout = Math.max(1, Math.round(read.requestTimeoutSeconds * 1000));
+  const server = http.createServer(
+    {
+      ...SERVER_OPTIONS,
+      requestTimeout,
+      headersTimeout: Math.min(SERVER_OPTIONS.headersTimeout, requestTimeout),
+      connectionsCheckingInterval: Math.min(SERVER_OPTIONS.connectionsCheckingInterval, requestTimeout),
+    },
+    route,
+  );
   // With a listener here Node no longer answers `100 Continue` by itself. The
   // request is routed like any other, and only a surface that has checked
   // the token tells the caller to go on.

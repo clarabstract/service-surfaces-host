@@ -12,6 +12,9 @@ export const BUILT_SURFACES: readonly SurfaceName[] = ['graphql'];
 
 export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 
+/** How long a request may take to arrive in full, by default. */
+export const DEFAULT_REQUEST_TIMEOUT_SECONDS = 30;
+
 /** Settings for the service's Postgres pool: a connection URL, or postgres.js options with an optional `url`. */
 export type DatabaseSettings = string | (postgres.Options<Record<string, postgres.PostgresType>> & { url?: string });
 
@@ -60,6 +63,12 @@ export interface ServiceSettings {
   graphql?: GraphqlSettings;
   /** The largest request body any surface accepts, in bytes. 1 MiB by default. */
   maxRequestBodySize?: number;
+  /**
+   * How long a request may take to arrive in full, in seconds: a request
+   * whose body hasn't arrived by then is dropped. A positive, finite number
+   * (fractions allowed); 30 by default.
+   */
+  requestTimeoutSeconds?: number;
   logger?: Logger;
 }
 
@@ -72,6 +81,7 @@ export interface ReadSettings {
   /** The service's one audience: the MCP endpoint's address. */
   audience: string;
   maxRequestBodySize: number;
+  requestTimeoutSeconds: number;
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -151,6 +161,10 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
   if (!Number.isSafeInteger(maxRequestBodySize) || maxRequestBodySize < 1) {
     problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
   }
+  const requestTimeoutSeconds = settings.requestTimeoutSeconds ?? DEFAULT_REQUEST_TIMEOUT_SECONDS;
+  if (typeof requestTimeoutSeconds !== 'number' || !Number.isFinite(requestTimeoutSeconds) || requestTimeoutSeconds <= 0) {
+    problems.push('requestTimeoutSeconds must be a positive number of seconds');
+  }
   if (settings.tokenCheck === null || typeof settings.tokenCheck !== 'object') {
     problems.push('tokenCheck must be the token check settings: trustedIssuers');
   }
@@ -159,5 +173,5 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
     problems.push('authenticate is not a setting: the host builds the token check from tokenCheck');
   }
   const audience = publicOrigin ? `${publicOrigin}${MCP_PATH}` : '';
-  return { read: { serviceName, mode, surfacesOn, publicOrigin, audience, maxRequestBodySize }, problems };
+  return { read: { serviceName, mode, surfacesOn, publicOrigin, audience, maxRequestBodySize, requestTimeoutSeconds }, problems };
 }

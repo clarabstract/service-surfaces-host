@@ -3,6 +3,7 @@ export {
   SURFACE_NAMES,
   BUILT_SURFACES,
   DEFAULT_MAX_REQUEST_BODY_SIZE,
+  DEFAULT_REQUEST_TIMEOUT_SECONDS,
   type SurfaceName,
   type ServiceSettings,
   type ServiceTokenCheckSettings,
@@ -17,6 +18,7 @@ export type { RunMode, TrustedIssuer, ClaimsMapper, ClaimsMapping } from 'jwt-te
 // What a service author needs to write handlers, so a service depends on this package alone.
 export {
   declaredError,
+  badInput,
   newId,
   newWireId,
   encodeId,

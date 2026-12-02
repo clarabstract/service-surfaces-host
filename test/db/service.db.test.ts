@@ -11,6 +11,7 @@ import type { Sql } from 'postgres';
 import { startLocalIssuer, type LocalIssuer } from 'jwt-tenant-auth/local-issuer';
 import {
   createService,
+  badInput,
   decodeId,
   newWireId,
   ServiceDefinitionError,
@@ -630,6 +631,29 @@ describe('switching surfaces off', () => {
   after(async () => {
     await issuer.close();
     await db.drop();
+  });
+
+  it('drops a request whose body stalls after requestTimeoutSeconds, and keeps the default at 30 s', async () => {
+    const short = await createService(settingsFor(db, issuer, { requestTimeoutSeconds: 2 }));
+    assert.equal(short.requestTimeout, 2000);
+    assert.ok(short.headersTimeout <= short.requestTimeout, 'Node needs headersTimeout no longer than requestTimeout');
+    assert.ok((short as http.Server & { connectionsCheckingInterval: number }).connectionsCheckingInterval <= 2000);
+    const http_ = await listen(short);
+    try {
+      const head = requestHead({ Authorization: `Bearer ${chat}`, 'Content-Length': '1000' });
+      const result = await rawRequest(http_.port, head, { body: '{', waitMs: 6000 });
+      assert.ok(result.closedMs !== null && result.closedMs >= 1900 && result.closedMs <= 3500, `dropped after ${result.closedMs} ms`);
+    } finally {
+      await http_.close();
+    }
+    const fallback = await createService(settingsFor(db, issuer));
+    assert.equal(fallback.requestTimeout, 30_000);
+    await new Promise<void>((resolve) => fallback.close(() => resolve()));
+  });
+
+  it('exports badInput, so a service needs this package alone', () => {
+    assert.equal(typeof badInput, 'function');
+    assert.equal(badInput('no').message, 'no');
   });
 
   it('treats a switched-off GraphQL like an unknown path: 401 without a token, 404 with one', async () => {

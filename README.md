@@ -17,7 +17,7 @@ returns a Node `http.Server` whose request listener only routes. It runs no
 operations, serves no surface and verifies no tokens itself.
 
 A service depends on this package alone: it re-exports what a handler needs
-(`Handler`, `HandlerContext`, `declaredError`, `newId`, `newWireId`,
+(`Handler`, `HandlerContext`, `declaredError`, `badInput`, `newId`, `newWireId`,
 `encodeId`, `decodeId`, `Caller`, `Logger`), the settings types, and
 `TENANT_HEADER` (`'Tenant-Id'`), the header a caller in several tenants names
 one with.
@@ -59,6 +59,7 @@ interface ServiceSettings {
   surfaces?: Partial<Record<SurfaceName, boolean>>; // false switches one off; all on by default
   graphql?: { registeredDocuments?: Readonly<Record<string, string>> };
   maxRequestBodySize?: number;                    // bytes, every surface; 1 MiB by default
+  requestTimeoutSeconds?: number;                 // seconds a request may take to arrive in full; positive, finite; 30 by default
   logger?: { error(message, details?): void; warn(message, details?): void }; // console by default
 }
 ```
@@ -92,7 +93,7 @@ each one that is on. Only `graphql` is served.
 `createService` rejects, and nothing listens, when:
 
 - the plain settings can't be served (`ServiceSettingsError`, every problem
-  listed): a bad service name or body limit, an unknown surface name, a
+  listed): a bad service name, body limit or request timeout, an unknown surface name, a
   `publicBaseUrl` that isn't an https origin (outside development and test),
   an `authenticate` setting (the host builds the one token check itself), or
   a setting the host sets itself or that is set once for the service:
@@ -186,9 +187,9 @@ with a token.
 
   | Option | Value | Node's default | Why |
   | --- | --- | --- | --- |
-  | `requestTimeout` | 30 s | 300 s | a caller with a valid token can't hold a body open for minutes |
+  | `requestTimeout` | 30 s, or `requestTimeoutSeconds` | 300 s | a caller with a valid token can't hold a body open for minutes |
   | `headersTimeout` | 10 s | the smaller of 60 s and `requestTimeout` | headers come before any token check; a connection that trickles them only holds a socket |
-  | `connectionsCheckingInterval` | 1 s | 30 s | how often Node looks for connections past those timeouts; at 30 s a request could outlive `requestTimeout` by up to 30 s |
+  | `connectionsCheckingInterval` | 1 s | 30 s | how often Node looks for connections past those timeouts (never more than `requestTimeout`, so a short `requestTimeoutSeconds` is honoured promptly; `headersTimeout` is likewise capped at it, as Node requires); at 30 s a request could outlive `requestTimeout` by up to 30 s |
   | `keepAliveTimeout` | 5 s | 5 s | stated, not changed |
   | `maxHeaderSize` | 16 KiB | 16 KiB, or `--max-http-header-size` | stated, so the flag can't raise it |
   | `insecureHTTPParser` | false | false, or `--insecure-http-parser` | stated, so the flag can't turn on lenient parsing |
