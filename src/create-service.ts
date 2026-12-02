@@ -1,4 +1,6 @@
 import http from 'node:http';
+import type http2 from 'node:http2';
+import type { Server } from 'node:net';
 import type { Duplex } from 'node:stream';
 import postgres from 'postgres';
 import { consoleLogger, createCommandRunner, loadTypeDefs, type Logger } from 'graphql-command-runner';
@@ -8,9 +10,10 @@ import { createJsonRpcSurface } from 'jsonrpc-surface';
 import { createTokenCheck } from 'jwt-tenant-auth';
 import { createMcpSurface } from 'mcp-tools-surface';
 import { createRestSurface } from 'rest-surface';
+import { createHttp2Listener, HTTP2_IDLE_SESSION_TIMEOUT_MS } from './http2-listener.ts';
 import { loginDiscovery } from './login-discovery.ts';
 import { createRouter, type Mount } from './router.ts';
-import { readSettings, type DatabaseSettings, type ServiceSettings } from './settings.ts';
+import { readSettings, type DatabaseSettings, type ReadSettings, type ServiceSettings } from './settings.ts';
 
 /**
  * The Node server's options. Node's defaults leave some of these open, or
@@ -76,17 +79,25 @@ function answerClientError(error: Error & { code?: string }, socket: Duplex, log
   socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 }
 
+/** What both listeners share: the one router, over the one database pool. */
+interface Prepared {
+  route: ReturnType<typeof createRouter>;
+  sql: postgres.Sql;
+  logger: Logger;
+  /** `requestTimeoutSeconds`, in milliseconds. */
+  requestTimeout: number;
+}
+
 /**
- * Prepares a service and returns its HTTP server, not yet listening. It
- * rejects, and nothing listens, when the settings can't be served, when the
- * handlers and operations don't match one to one (or anything else the
- * command runner refuses), when the database login could see past the
- * tenant wall, or when a switched-on surface refuses its options. Closing the
- * server ends the database pool.
+ * Builds the token check, the runner, each switched-on surface and the
+ * router, once, whatever will listen. `listenerProblems` adds what the
+ * caller finds wrong with the port settings. It rejects, with any pool it
+ * opened ended, for everything `createService` is documented to reject for.
  */
-export async function createService(settings: ServiceSettings): Promise<http.Server> {
+async function prepare(settings: ServiceSettings, listenerProblems: (read: ReadSettings) => string[]): Promise<Prepared> {
   const { read, problems } = readSettings(settings);
   const logger = settings.logger ?? consoleLogger;
+  problems.push(...listenerProblems(read));
   if (problems.length) throw new ServiceSettingsError(problems);
 
   // One mode and one audience for the whole service, set here and nowhere
@@ -154,9 +165,13 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
     throw error;
   }
 
+  return { route, sql, logger, requestTimeout: Math.max(1, Math.round(read.requestTimeoutSeconds * 1000)) };
+}
+
+/** The HTTP/1.1 server for a prepared service, not yet listening. */
+function createHttp1Server({ route, logger, requestTimeout }: Prepared): http.Server {
   // Node refuses a headersTimeout longer than requestTimeout, and checks for
   // overdue connections no less often than the request timeout.
-  const requestTimeout = Math.max(1, Math.round(read.requestTimeoutSeconds * 1000));
   const server = http.createServer(
     {
       ...SERVER_OPTIONS,
@@ -171,8 +186,87 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
   // the token tells the caller to go on.
   server.on('checkContinue', route);
   server.on('clientError', (error, socket) => answerClientError(error as Error & { code?: string }, socket, logger));
+  return server;
+}
+
+/**
+ * Prepares a service and returns its HTTP/1.1 server, not yet listening, for
+ * the caller to listen with; `startService` listens itself, and can serve
+ * HTTP/2 as well. It rejects, and nothing listens, when the settings can't
+ * be served, when the handlers and operations don't match one to one (or
+ * anything else the command runner refuses), when the database login could
+ * see past the tenant wall, or when a switched-on surface refuses its
+ * options. Closing the server ends the database pool.
+ */
+export async function createService(settings: ServiceSettings): Promise<http.Server> {
+  const prepared = await prepare(settings, (read) =>
+    read.http1Port !== undefined || read.http2Port !== undefined
+      ? ["http1Port and http2Port are startService's settings: createService returns the HTTP/1.1 server, and its caller listens"]
+      : [],
+  );
+  const server = createHttp1Server(prepared);
   server.once('close', () => {
-    void sql.end({ timeout: 5 });
+    void prepared.sql.end({ timeout: 5 });
   });
   return server;
+}
+
+/** A service that is listening. */
+export interface RunningService {
+  /** The HTTP/1.1 listener, or null without `http1Port`. Its `address()` has the port it took. */
+  readonly http1: http.Server | null;
+  /** The HTTP/2 listener, or null without `http2Port`. */
+  readonly http2: http2.Http2Server | null;
+  /**
+   * Stops both listeners, lets the calls in flight finish, then ends the
+   * database pool. An HTTP/1.1 connection or HTTP/2 stream a client holds
+   * open holds this up, for no longer than the request timeout on HTTP/2.
+   */
+  close(): Promise<void>;
+}
+
+function listen(server: Server, port: number, host: string | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+}
+
+/**
+ * Prepares a service as `createService` does, and listens: HTTP/1.1 on
+ * `http1Port`, HTTP/2 (cleartext, by prior knowledge) on `http2Port`, or
+ * both, in this one process, with the same router and the same database
+ * pool behind each. It rejects, and nothing is left listening, for
+ * everything `createService` rejects for, when neither port is set, and when
+ * either listener can't take its port.
+ */
+export async function startService(settings: ServiceSettings): Promise<RunningService> {
+  const prepared = await prepare(settings, (read) =>
+    read.http1Port === undefined && read.http2Port === undefined
+      ? ['nothing would be served: set http1Port (HTTP/1.1), http2Port (HTTP/2), or both']
+      : [],
+  );
+  const http1 = settings.http1Port === undefined ? null : createHttp1Server(prepared);
+  const http2Listener =
+    settings.http2Port === undefined
+      ? null
+      : createHttp2Listener(prepared.route, { requestTimeoutMs: prepared.requestTimeout, idleSessionTimeoutMs: HTTP2_IDLE_SESSION_TIMEOUT_MS, logger: prepared.logger });
+  const close = async () => {
+    await Promise.all([
+      http1?.listening ? new Promise<void>((resolve) => http1.close(() => resolve())) : undefined,
+      http2Listener?.close(),
+    ]);
+    await prepared.sql.end({ timeout: 5 });
+  };
+  try {
+    if (http1) await listen(http1, settings.http1Port!, settings.listenHost);
+    if (http2Listener) await listen(http2Listener.server, settings.http2Port!, settings.listenHost);
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  return { http1, http2: http2Listener?.server ?? null, close };
 }

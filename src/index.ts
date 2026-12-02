@@ -1,4 +1,4 @@
-export { createService, ServiceSettingsError } from './create-service.ts';
+export { createService, startService, ServiceSettingsError, type RunningService } from './create-service.ts';
 export {
   SURFACE_NAMES,
   DEFAULT_REQUEST_TIMEOUT_SECONDS,

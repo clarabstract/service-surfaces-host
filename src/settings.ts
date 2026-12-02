@@ -78,6 +78,20 @@ export interface ServiceSettings {
    * (fractions allowed); 30 by default.
    */
   requestTimeoutSeconds?: number;
+  /**
+   * The port `startService` serves HTTP/1.1 on. Left out, it serves none.
+   * 0 takes any free port.
+   */
+  http1Port?: number;
+  /**
+   * The port `startService` serves HTTP/2 on: cleartext, by prior knowledge
+   * only (no TLS, no HTTP/1.1, no Upgrade), which is what native gRPC and a
+   * platform that speaks HTTP/2 to its containers need. Left out, it serves
+   * none. Never the same port as `http1Port`. 0 takes any free port.
+   */
+  http2Port?: number;
+  /** The address `startService` listens on. Every address by default, as Node does. */
+  listenHost?: string;
   logger?: Logger;
 }
 
@@ -91,6 +105,9 @@ export interface ReadSettings {
   audience: string;
   maxRequestBodySize: number;
   requestTimeoutSeconds: number;
+  /** The ports as given: undefined for a listener that is off. */
+  http1Port: number | undefined;
+  http2Port: number | undefined;
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -136,6 +153,16 @@ function misplacedSettings(settings: ServiceSettings, problems: string[]): void 
   }
 }
 
+/** A port setting: undefined, or a whole number from 0 (any free port) to 65535. */
+function readPort(name: string, given: unknown, problems: string[]): number | undefined {
+  if (given === undefined) return undefined;
+  if (!Number.isInteger(given) || (given as number) < 0 || (given as number) > 65535) {
+    problems.push(`${name} must be a port number from 0 to 65535, or left out to switch that listener off`);
+    return undefined;
+  }
+  return given as number;
+}
+
 /** Checks the plain-data settings. Returns what the host needs, or every problem found. */
 export function readSettings(settings: ServiceSettings): { read: ReadSettings; problems: string[] } {
   const problems: string[] = [];
@@ -171,6 +198,14 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
   if (typeof requestTimeoutSeconds !== 'number' || !Number.isFinite(requestTimeoutSeconds) || requestTimeoutSeconds <= 0 || requestTimeoutSeconds > 3600) {
     problems.push('requestTimeoutSeconds must be a positive number of seconds, at most 3600 (one hour)');
   }
+  const http1Port = readPort('http1Port', settings.http1Port, problems);
+  const http2Port = readPort('http2Port', settings.http2Port, problems);
+  if (http1Port !== undefined && http1Port !== 0 && http1Port === http2Port) {
+    problems.push(`http1Port and http2Port are both ${http1Port}: HTTP/1.1 and HTTP/2 are served on two ports, never one`);
+  }
+  if (settings.listenHost !== undefined && (typeof settings.listenHost !== 'string' || settings.listenHost === '')) {
+    problems.push('listenHost must be the address to listen on, such as 127.0.0.1, or left out for every address');
+  }
   if (settings.tokenCheck === null || typeof settings.tokenCheck !== 'object') {
     problems.push('tokenCheck must be the token check settings: trustedIssuers');
   }
@@ -187,5 +222,5 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
     problems.push('authenticate is not a setting: the host builds the token check from tokenCheck');
   }
   const audience = publicOrigin ? `${publicOrigin}${MCP_PATH}` : '';
-  return { read: { serviceName, mode, surfacesOn, publicOrigin, audience, maxRequestBodySize, requestTimeoutSeconds }, problems };
+  return { read: { serviceName, mode, surfacesOn, publicOrigin, audience, maxRequestBodySize, requestTimeoutSeconds, http1Port, http2Port }, problems };
 }

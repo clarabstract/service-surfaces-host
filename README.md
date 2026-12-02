@@ -16,8 +16,10 @@ handlers and its settings. It builds the Postgres pool, the
 ([GraphQL](../graphql-surface), [Connect](../connect-surface),
 [MCP](../mcp-tools-surface), [REST](../rest-surface),
 [JSON-RPC](../jsonrpc-surface)), and returns a Node `http.Server` whose
-request listener only routes. It runs no operations, serves no surface and
-verifies no tokens itself.
+request listener only routes (`createService`), or listens itself on an
+HTTP/1.1 port, an HTTP/2 port or both (`startService`,
+[below](#two-ports-http11-and-http2)). It runs no operations, serves no
+surface and verifies no tokens itself.
 
 A service author writes the GraphQL schema, the entity specs, one handler
 per operation and the settings below, and gets every operation on all five
@@ -73,6 +75,9 @@ interface ServiceSettings {
   connect?: { service?: DescService };            // the generated service descriptor; required while Connect is on
   maxRequestBodySize?: number;                    // bytes, every surface; 1 MiB by default
   requestTimeoutSeconds?: number;                 // seconds a request may take to arrive in full; more than 0 and at most 3600 (one hour); 30 by default
+  http1Port?: number;                             // startService only: the HTTP/1.1 port; no HTTP/1.1 listener when left out; 0 is any free port
+  http2Port?: number;                             // startService only: the HTTP/2 port (cleartext, prior knowledge); no HTTP/2 listener when left out
+  listenHost?: string;                            // startService only: the address to listen on; every address by default
   logger?: { error(message, details?): void; warn(message, details?): void }; // console by default
 }
 ```
@@ -97,6 +102,150 @@ jwt-tenant-auth's local issuer.
 token for the bare origin is refused.
 
 **The tenant header** is `Tenant-Id`, fixed. `X-Tenant-Id` is ignored.
+
+## Two ports: HTTP/1.1 and HTTP/2
+
+```ts
+import { startService } from 'service-surfaces-host';
+
+const service = await startService({ ...settings, http1Port: 8080, http2Port: 8081 });
+// service.http1, service.http2: the Node servers (null for a listener that is off)
+await service.close();                            // both listeners, then the database pool
+```
+
+`startService` prepares the service exactly as `createService` does and
+listens itself. **Both listeners run in the one process**, with the same
+router, the same surfaces, the same token check and the same database pool
+behind each: a call is the same call whichever port it came in on.
+
+| Setting | Listener |
+| --- | --- |
+| `http1Port` | HTTP/1.1, as `createService`'s server: the options under [The server](#the-server) |
+| `http2Port` | HTTP/2, cleartext, by prior knowledge only (`http2.createServer`): no TLS, no HTTP/1.1 on that port, no `Upgrade`, and nothing that looks at a connection's first bytes to pick a protocol |
+
+Either alone or both. With only `http2Port` the process serves HTTP/2 and
+nothing else, which is what a platform that routes to one container port and
+speaks HTTP/2 to it needs. It refuses to start (`ServiceSettingsError`) with
+neither port ("nothing would be served"), with the same port for both, or
+with a port that isn't a whole number from 0 to 65535. If either listener
+can't take its port, the other is closed, the pool is ended and
+`startService` rejects with Node's error (`EADDRINUSE`, say).
+`createService` is unchanged and still returns the HTTP/1.1 server for its
+caller to listen with; it refuses the two port settings rather than ignore
+them.
+
+All five surfaces work on the HTTP/2 port unchanged, through Node's
+compatibility request and response, and Connect also serves **native gRPC**
+there (connect-node does that itself over HTTP/2). The login discovery
+document, the routing and every status are the same as on HTTP/1.1.
+
+**A refusal differs.** On HTTP/1.1 every refusal carries `Connection: close`
+and the connection is destroyed once the answer is written. On HTTP/2 a
+refusal is answered on its own stream, which is then reset (`NO_ERROR`,
+after the whole answer, if the request is still open) so that no more of its
+body is wanted; the session stays open, other callers'
+streams on it are untouched, and there is no `Connection` header, which
+HTTP/2 forbids. Nothing in the host or the surfaces sends a GOAWAY, starts a
+grace timer or destroys a session because of a refusal. The reason: an
+HTTP/1.1 connection carries one caller's requests and can only stop a body
+by closing; an HTTP/2 session may carry many callers' calls at once (a proxy
+in front can put everyone on one), and a stream can be ended by itself. Flow
+control bounds what a well-behaved client can already have sent (one window,
+64 KiB); what a misbehaving client keeps sending on a reset stream is
+discarded inside Node's protocol layer, never buffered and never handed to
+the service. A client that sends past the window before it is answered
+breaks the protocol; what was seen is that Node closes that session by
+itself if the bytes arrive before the answer has gone out, and discards
+them if they arrive after (which of the two is a race, and the test accepts
+either). A flood of bytes
+that are read and dropped still costs network and CPU: limiting volume is
+for whatever sits in front. As on HTTP/1.1, no body is read before the token
+check, and `maxRequestBodySize` applies the same way (413; `429
+resource_exhausted` on Connect; `grpc-status: 8` on gRPC), with the stream
+ended and the operation never run.
+[node-http-refusal's README](../node-http-refusal/README.md) has the
+per-function detail.
+
+**Timeouts on the HTTP/2 port.** HTTP/2 in Node has no `requestTimeout`,
+`headersTimeout` or `keepAliveTimeout`. Two timeouts stand in for them, and
+there are no others:
+
+| Timeout | Value | What happens |
+| --- | --- | --- |
+| idle session | 30 s (`HTTP2_IDLE_SESSION_TIMEOUT_MS`), not a setting | a session with no frame either way for that long is closed gracefully: GOAWAY, and any call still open on it finishes or meets the next timeout |
+| call | `requestTimeoutSeconds` (30 s by default) | a stream still open that long after it was opened is reset with `CANCEL` and logged at warn, whatever it was waiting for: its body, the handler, or the client to read the answer |
+
+The call timeout is broader than on HTTP/1.1, where `requestTimeoutSeconds`
+only bounds how long a request takes to arrive: on HTTP/2 it bounds the
+whole call, so a handler slower than that is cut off there and not on
+HTTP/1.1 (the operation itself is not stopped: its transaction runs on). It
+covers the whole call because nothing else ends a stream whose client never
+reads its answer.
+
+The same timer covers one hole found on Node 26: a stream that was answered
+and reset while its request was paused with part of its body unread is
+never destroyed by Node. Refusals made here don't leave one (node-http-refusal
+resumes the request), but Yoga and connect-node do, each on its own 413 for
+a body with no stated length that passes the limit (GraphQL, Connect and
+gRPC). Such a stream holds at most one flow-control window and counts
+against the session's 100 until the call timeout, when the listener
+destroys it; `close()` can wait that long for it too.
+
+**Limits on the HTTP/2 port** (`HTTP2_SERVER_OPTIONS` in
+`src/http2-listener.ts`; constants, not settings):
+
+| Option | Value | Node's default | Why |
+| --- | --- | --- | --- |
+| `settings.maxConcurrentStreams` | 100 | unlimited | one session could otherwise hold thousands of calls open; past 100 a stream is refused (`REFUSED_STREAM`, which a client may retry) and the session kept |
+| `settings.maxHeaderListSize` | 16 KiB | 64 KiB | the same cap on headers as HTTP/1.1's `maxHeaderSize`. Node enforces it only once the client has acknowledged the server's settings (64 KiB until then); a stream over it is reset with `ENHANCE_YOUR_CALM` and the session kept |
+| `maxSessionMemory` | 10 MB | 10 MB | stated, not changed |
+| `maxHeaderListPairs` | 128 | 128 | stated |
+| `maxSessionInvalidFrames`, `maxSessionRejectedStreams` | 1000, 100 | the same | stated |
+| `streamResetBurst`, `streamResetRate` | 1000, 33 | the same | stated: Node's bound on a client that opens and resets streams rapidly |
+
+As on HTTP/1.1, the number of connections is not capped here.
+`Expect: 100-continue` is handled as on HTTP/1.1: the listener routes
+`checkContinue`, and a surface sends `100 Continue` only after its token
+check.
+
+**Shutdown.** `service.close()` stops both listeners, lets calls in flight
+finish (an idle HTTP/2 session is closed at once; one with a call open
+closes when the call ends, at the latest at its timeout), then ends the
+pool.
+
+### Not done
+
+- `grpc-timeout` is parsed but not enforced, and a refused compressed gRPC
+  message doesn't name the accepted encodings; see
+  [connect-surface's README](../connect-surface/README.md).
+- The MCP SDK's Node adapter sets `Connection: close` on its own 413 (a body
+  with no stated length that passes the limit). On HTTP/2 Node drops the
+  header and prints one `UnsupportedWarning` per process. Nothing fails; the
+  header is the adapter's, not this code's.
+- No gRPC health service (`grpc.health.v1`).
+
+### Not verified
+
+- **A platform's HTTP/2-only mode.** Nothing was deployed. On Cloud Run with
+  end-to-end HTTP/2 the container must speak cleartext HTTP/2, which
+  `http2Port` alone does. Its docs say HTTP probes use HTTP/1, so in that
+  mode there is no HTTP liveness probe: the default TCP startup probe works,
+  and a liveness probe would need the gRPC health protocol, which isn't
+  served ([health checks](https://docs.cloud.google.com/run/docs/configuring/healthchecks),
+  [HTTP/2](https://docs.cloud.google.com/run/docs/configuring/http2); read,
+  not tested). Whether its front end puts several callers on one session,
+  and what it does when a stream is reset after an answer, is not known.
+- **Clients other than Node's.** Every HTTP/2 test uses Node's `http2`
+  client, or frames written by hand for what Node's client won't do; gRPC
+  calls are framed by hand too. grpc-go, grpc-java, grpcurl, curl
+  `--http2-prior-knowledge` and connect-node's own gRPC client were not run
+  against it here. One thing seen in Node's client: it goes on counting the
+  unsent body of a refused call against its own `maxSessionMemory` (10 MB),
+  and fails its next call on that session itself once refused bodies add up
+  to that, whatever the server did; the tests raise the client's limit.
+- Everything ran on loopback, on one machine, on Node 26. Long-running load
+  and memory under a sustained flood were not measured beyond one 256 MiB
+  burst.
 
 ## The surfaces and their addresses
 
@@ -152,7 +301,7 @@ contract:fixture` writes its `proto/` and `gen/` again after a schema change.
 `createService` rejects, and nothing listens, when:
 
 - the plain settings can't be served (`ServiceSettingsError`, every problem
-  listed): a bad service name, body limit or request timeout, an unknown surface name, a
+  listed): a bad service name, body limit, request timeout or port (for `startService`, also no port at all, or one port for both), an unknown surface name, a
   `publicBaseUrl` that isn't an https origin (outside development and test),
   an `authenticate` setting (the host builds the one token check itself), or
   a setting the host sets itself or that is set once for the service:
@@ -277,6 +426,9 @@ whatever the request's host or forwarded headers say.
   ("The connection after a refusal", "Pipelining").
 - Closing the server ends the database pool.
 
+These are the HTTP/1.1 listener's. The HTTP/2 listener's timeouts, limits
+and refusals are under [Two ports](#two-ports-http11-and-http2).
+
 ## Tests
 
 ```
@@ -301,7 +453,11 @@ The tests serve media-wishlist-service from its spec (copied into
 hand-written item table (`item.sql`) and real handlers for its six
 operations, and its generated Connect contract (`proto/`, `gen/`).
 `test/db/surfaces.db.test.ts` calls the same query and mutation over all
-five surfaces and checks the host's part in each surface's refusals. Tokens come from jwt-tenant-auth's local issuer. The production
+five surfaces and checks the host's part in each surface's refusals.
+`test/db/http2.db.test.ts` does the same on `startService`'s HTTP/2 listener
+(Node's `http2` client; native gRPC as hand-framed protobuf messages; a
+client that writes frames by hand for the floods), with both listeners
+together, either alone, the two timeouts and the startup refusals. Tokens come from jwt-tenant-auth's local issuer. The production
 tests give it an https name (`test/support/https-issuer.ts`): its tokens
 carry that issuer, and a stand-in `fetch` for the token check answers the
 https key URL from the local issuer; keys and signatures are real. One embedded
