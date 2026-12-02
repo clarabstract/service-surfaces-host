@@ -101,10 +101,11 @@ describe('readSettings', () => {
     for (const bad of [0, -1, 1.5, '1024', Number.NaN]) assert.equal(problemsOf({ maxRequestBodySize: bad }).length, 1, String(bad));
   });
 
-  it('takes a request timeout in seconds, 30 by default, and refuses one that is not positive and finite', () => {
+  it('takes a request timeout in seconds, 30 by default, and refuses one that is not positive and finite or is over an hour', () => {
     assert.equal(readSettings(base).read.requestTimeoutSeconds, 30);
     assert.equal(readSettings({ ...base, requestTimeoutSeconds: 0.5 }).read.requestTimeoutSeconds, 0.5);
-    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, '30']) assert.equal(problemsOf({ requestTimeoutSeconds: bad }).length, 1, String(bad));
+    assert.equal(readSettings({ ...base, requestTimeoutSeconds: 3600 }).read.requestTimeoutSeconds, 3600);
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 3601, '30']) assert.equal(problemsOf({ requestTimeoutSeconds: bad }).length, 1, String(bad));
   });
 
   it('names every problem at once', () => {

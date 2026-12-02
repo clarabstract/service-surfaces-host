@@ -162,8 +162,8 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
     problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
   }
   const requestTimeoutSeconds = settings.requestTimeoutSeconds ?? DEFAULT_REQUEST_TIMEOUT_SECONDS;
-  if (typeof requestTimeoutSeconds !== 'number' || !Number.isFinite(requestTimeoutSeconds) || requestTimeoutSeconds <= 0) {
-    problems.push('requestTimeoutSeconds must be a positive number of seconds');
+  if (typeof requestTimeoutSeconds !== 'number' || !Number.isFinite(requestTimeoutSeconds) || requestTimeoutSeconds <= 0 || requestTimeoutSeconds > 3600) {
+    problems.push('requestTimeoutSeconds must be a positive number of seconds, at most 3600 (one hour)');
   }
   if (settings.tokenCheck === null || typeof settings.tokenCheck !== 'object') {
     problems.push('tokenCheck must be the token check settings: trustedIssuers');

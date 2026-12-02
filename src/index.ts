@@ -1,4 +1,4 @@
-export { createService, ServiceSettingsError, REQUEST_TIMEOUT_MS } from './create-service.ts';
+export { createService, ServiceSettingsError } from './create-service.ts';
 export {
   SURFACE_NAMES,
   BUILT_SURFACES,

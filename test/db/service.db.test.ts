@@ -539,8 +539,8 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.equal(server.maxRequestsPerSocket, 0, 'unlimited: a connection without a valid token ends at its first refusal');
     assert.equal(server.maxConnections, undefined);
     assert.deepEqual(
-      { requestTimeout: SERVER_OPTIONS.requestTimeout, connectionsCheckingInterval: SERVER_OPTIONS.connectionsCheckingInterval, insecureHTTPParser: SERVER_OPTIONS.insecureHTTPParser },
-      { requestTimeout: 30_000, connectionsCheckingInterval: 1_000, insecureHTTPParser: false },
+      { connectionsCheckingInterval: SERVER_OPTIONS.connectionsCheckingInterval, insecureHTTPParser: SERVER_OPTIONS.insecureHTTPParser },
+      { connectionsCheckingInterval: 1_000, insecureHTTPParser: false },
     );
   });
 });

@@ -8,17 +8,13 @@ import { loginDiscovery } from './login-discovery.ts';
 import { createRouter, type Mount } from './router.ts';
 import { BUILT_SURFACES, readSettings, type DatabaseSettings, type ServiceSettings } from './settings.ts';
 
-/** The default for `requestTimeoutSeconds`, in ms: a request whose body hasn't fully arrived by then is dropped (Node's default is 300 s). */
-export const REQUEST_TIMEOUT_MS = 30_000;
-
 /**
  * The Node server's options. Node's defaults leave some of these open, or
  * let a process-wide flag change them; each is set here so the service
  * doesn't depend on either.
  */
 export const SERVER_OPTIONS = {
-  requestTimeout: REQUEST_TIMEOUT_MS,
-  // Node's default is the smaller of 60 s and requestTimeout. Every header a
+  // Node's default is the smaller of 60 s and requestTimeout (which createService sets from the settings). Every header a
   // caller sends fits in one packet; a connection that trickles them in only
   // holds a socket open, before any token is checked.
   headersTimeout: 10_000,

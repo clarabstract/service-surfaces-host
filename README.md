@@ -59,7 +59,7 @@ interface ServiceSettings {
   surfaces?: Partial<Record<SurfaceName, boolean>>; // false switches one off; all on by default
   graphql?: { registeredDocuments?: Readonly<Record<string, string>> };
   maxRequestBodySize?: number;                    // bytes, every surface; 1 MiB by default
-  requestTimeoutSeconds?: number;                 // seconds a request may take to arrive in full; positive, finite; 30 by default
+  requestTimeoutSeconds?: number;                 // seconds a request may take to arrive in full; more than 0 and at most 3600 (one hour); 30 by default
   logger?: { error(message, details?): void; warn(message, details?): void }; // console by default
 }
 ```
