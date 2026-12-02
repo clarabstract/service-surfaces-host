@@ -131,8 +131,8 @@ with a port that isn't a whole number from 0 to 65535. If either listener
 can't take its port, the other is closed, the pool is ended and
 `startService` rejects with Node's error (`EADDRINUSE`, say).
 `createService` is unchanged and still returns the HTTP/1.1 server for its
-caller to listen with; it refuses the two port settings rather than ignore
-them.
+caller to listen with; it refuses the two port settings and `listenHost`
+rather than ignore them.
 
 All five surfaces work on the HTTP/2 port unchanged, through Node's
 compatibility request and response, and Connect also serves **native gRPC**
@@ -173,7 +173,7 @@ there are no others:
 | Timeout | Value | What happens |
 | --- | --- | --- |
 | idle session | 30 s (`HTTP2_IDLE_SESSION_TIMEOUT_MS`), not a setting | a session with no frame either way for that long is closed gracefully: GOAWAY, and any call still open on it finishes or meets the next timeout |
-| call | `requestTimeoutSeconds` (30 s by default) | a stream still open that long after it was opened is reset with `CANCEL` and logged at warn, whatever it was waiting for: its body, the handler, or the client to read the answer |
+| call | `requestTimeoutSeconds` (30 s by default) | a stream still open that long after it was opened is reset with `CANCEL`, whatever it was waiting for: its body, the handler, or the client to read the answer. It is logged at warn only if no answer had been started: a caller without a token is answered at once, so it can't produce log lines this way (it can still hold a refused stream open that long, by never reading the refusal) |
 
 The call timeout is broader than on HTTP/1.1, where `requestTimeoutSeconds`
 only bounds how long a request takes to arrive: on HTTP/2 it bounds the
@@ -181,6 +181,10 @@ whole call, so a handler slower than that is cut off there and not on
 HTTP/1.1 (the operation itself is not stopped: its transaction runs on). It
 covers the whole call because nothing else ends a stream whose client never
 reads its answer.
+
+A refusal whose answer ends with its headers (to a HEAD, say) is reset like
+any other; node-http-refusal's README says how, and the discovery document
+is answered through the same helper on HTTP/2.
 
 The same timer covers one hole found on Node 26: a stream that was answered
 and reset while its request was paused with part of its body unread is
@@ -209,9 +213,17 @@ As on HTTP/1.1, the number of connections is not capped here.
 check.
 
 **Shutdown.** `service.close()` stops both listeners, lets calls in flight
-finish (an idle HTTP/2 session is closed at once; one with a call open
-closes when the call ends, at the latest at its timeout), then ends the
-pool.
+finish, then ends the pool. What it guarantees: it resolves no later than
+about one `requestTimeoutSeconds` after it was called (plus up to 5 s for
+the pool), and calling it again returns the same promise, so a second call
+can't end the pool under the first one's calls.
+
+| Listener | Idle connection | Call in flight | Call still open one request timeout later |
+| --- | --- | --- | --- |
+| HTTP/1.1 | closed at once | finishes, then its connection closes | its connection is destroyed (`closeAllConnections`). Node stops checking `requestTimeout` and `headersTimeout` once a server is closing, so nothing else would end a request a client never finishes |
+| HTTP/2 | session closed at once (GOAWAY) | finishes; the session closes when its last call ends | the stream is reset by the call timeout, counted from when the stream was opened |
+
+A call cut off this way may have run, or be running, its operation.
 
 ### Not done
 

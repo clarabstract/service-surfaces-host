@@ -101,8 +101,9 @@ export function createRouter(options: { mounts: readonly Mount[]; discovery: Log
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         return refuseOrNotFound(req, res, authenticate, logger, { status: 405, headers: { allow: 'GET, HEAD' } });
       }
-      if (hasBody(req)) {
-        // The router never reads a body: close rather than drain it.
+      // The router never reads a body: close rather than drain it. An HTTP/2 request can carry one that no header
+      // states, and there closing ends only a stream that is still open.
+      if (hasBody(req) || req.httpVersionMajor === 2) {
         answerAndClose(req, res, 200, JSON_TYPE, discovery.body);
         return;
       }

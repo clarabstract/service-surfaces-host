@@ -200,8 +200,8 @@ function createHttp1Server({ route, logger, requestTimeout }: Prepared): http.Se
  */
 export async function createService(settings: ServiceSettings): Promise<http.Server> {
   const prepared = await prepare(settings, (read) =>
-    read.http1Port !== undefined || read.http2Port !== undefined
-      ? ["http1Port and http2Port are startService's settings: createService returns the HTTP/1.1 server, and its caller listens"]
+    read.http1Port !== undefined || read.http2Port !== undefined || settings.listenHost !== undefined
+      ? ["http1Port, http2Port and listenHost are startService's settings: createService returns the HTTP/1.1 server, and its caller listens"]
       : [],
   );
   const server = createHttp1Server(prepared);
@@ -219,10 +219,29 @@ export interface RunningService {
   readonly http2: http2.Http2Server | null;
   /**
    * Stops both listeners, lets the calls in flight finish, then ends the
-   * database pool. An HTTP/1.1 connection or HTTP/2 stream a client holds
-   * open holds this up, for no longer than the request timeout on HTTP/2.
+   * database pool. A call still open one request timeout after this was
+   * called is cut off: its HTTP/2 stream is reset, its HTTP/1.1 connection
+   * destroyed. Calling it again gives the same promise.
    */
   close(): Promise<void>;
+}
+
+/**
+ * Closes the HTTP/1.1 server, and destroys the connections still open
+ * `afterMs` later. Node stops checking its request and headers timeouts once
+ * a server is closing, so without this a client that never finishes its
+ * request would hold the close for ever.
+ */
+function closeHttp1(server: http.Server, afterMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    if (!server.listening) return resolve();
+    const timer = setTimeout(() => server.closeAllConnections(), afterMs);
+    timer.unref();
+    server.close(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
 }
 
 function listen(server: Server, port: number, host: string | undefined): Promise<void> {
@@ -254,13 +273,13 @@ export async function startService(settings: ServiceSettings): Promise<RunningSe
     settings.http2Port === undefined
       ? null
       : createHttp2Listener(prepared.route, { requestTimeoutMs: prepared.requestTimeout, idleSessionTimeoutMs: HTTP2_IDLE_SESSION_TIMEOUT_MS, logger: prepared.logger });
-  const close = async () => {
-    await Promise.all([
-      http1?.listening ? new Promise<void>((resolve) => http1.close(() => resolve())) : undefined,
-      http2Listener?.close(),
-    ]);
-    await prepared.sql.end({ timeout: 5 });
-  };
+  let closing: Promise<void> | undefined;
+  // One close, whoever asks and however often: a second must not end the pool under the first's calls.
+  const close = () =>
+    (closing ??= (async () => {
+      await Promise.all([http1 ? closeHttp1(http1, prepared.requestTimeout) : undefined, http2Listener?.close()]);
+      await prepared.sql.end({ timeout: 5 });
+    })());
   try {
     if (http1) await listen(http1, settings.http1Port!, settings.listenHost);
     if (http2Listener) await listen(http2Listener.server, settings.http2Port!, settings.listenHost);

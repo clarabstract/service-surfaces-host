@@ -605,6 +605,32 @@ describe('the HTTP/2 timeouts', () => {
     assert.ok(logger.entries.some((entry) => entry.level === 'warn' && /still open after the request timeout/.test(entry.message) && entry.details?.path === '/api/addItem'));
   });
 
+  it('resets at once a HEAD without a token that carries a body it never ends, holds none of them, and logs nothing', async () => {
+    const held = openStreams(service.http2!);
+    const raw = await rawSession(portOf(service.http2!));
+    try {
+      const paths = [...SURFACES.map((surface) => TARGETS[surface].path), DISCOVERY_PATH, '/nothing/here'];
+      const ids: number[] = [];
+      for (let i = 0; i < 60; i++) {
+        const id = 1 + 2 * i;
+        ids.push(id);
+        raw.open(id, 'HEAD', paths[i % paths.length]!);
+        await raw.flood(id, 16 * KiB);
+        // Three at a time: a client that keeps to the session's one 64 KiB window can't have more under way.
+        if (i % 3 === 2) await until(() => ids.every((sent) => raw.resets.has(sent)), 500);
+      }
+      assert.ok(await until(() => ids.every((id) => raw.resets.has(id)), 500), `reset ${raw.resets.size} of ${ids.length} well before the request timeout`);
+      for (const id of ids) assert.equal(raw.resets.get(id), NGHTTP2_NO_ERROR, `stream ${id}`);
+      assert.ok(await until(() => held.size === 0, 500), `the server still holds ${held.size} streams`);
+      assert.equal(raw.goaway, null);
+      // Past the request timeout: nothing was left for it to end, so nothing to log.
+      await pause(1300);
+      assert.deepEqual(logger.entries.filter((entry) => entry.details?.method === 'HEAD'), []);
+    } finally {
+      raw.close();
+    }
+  });
+
   it('ends a call that is still being answered after requestTimeoutSeconds, and serves the next one on the session', async () => {
     const slow = await http2Call(session, 'GET', '/api/items', { authorization: `Bearer ${chat}` });
     assert.equal(slow.rstCode, NGHTTP2_CANCEL);
@@ -750,6 +776,47 @@ describe('startService', () => {
     session.destroy();
   });
 
+  it('closes within the request timeout though an HTTP/1.1 client never finishes its request, with or without a token', async () => {
+    for (const request of [`POST /api/addItem HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer ${chat}\r\nContent-Length: 100\r\n\r\n{"title":`, 'POST /api/addItem HTTP/1.1\r\nHost: x\r\n']) {
+      const service = await start(db, issuer, { requestTimeoutSeconds: 1 });
+      const socket = net.connect(portOf(service.http1!), '127.0.0.1');
+      socket.on('error', () => {});
+      const gone = new Promise<void>((resolve) => socket.once('close', () => resolve()));
+      socket.write(request);
+      await pause(200);
+      const startedAt = performance.now();
+      await service.close();
+      const ms = performance.now() - startedAt;
+      assert.ok(ms >= 900 && ms <= 2500, `closed after ${Math.round(ms)} ms`);
+      await gone;
+      assert.equal(await poolConnections(), 0, 'the pool was ended');
+    }
+  });
+
+  it('closes once however often it is asked: a second close() does not end the pool under a call in flight', async () => {
+    const slow: typeof handlers.items = async (context) => {
+      await pause(400);
+      return handlers.items!(context);
+    };
+    const service = await start(db, issuer, { handlers: { ...handlers, items: slow } });
+    const session = http2Session(portOf(service.http2!));
+    const one = surfaceCalls(overHttp1(portOf(service.http1!))).rest.list(chat);
+    const two = surfaceCalls(overHttp2(session)).rest.list(chat);
+    await pause(100);
+    const first = service.close();
+    const second = service.close();
+    assert.equal(second, first, 'the one promise');
+    let secondDone = false;
+    void second.then(() => (secondDone = true));
+    assert.ok(Array.isArray(await one));
+    assert.ok(Array.isArray(await two));
+    assert.equal(secondDone, false, 'not resolved before the calls were answered');
+    await first;
+    await service.close();
+    assert.equal(await poolConnections(), 0);
+    session.destroy();
+  });
+
   it('refuses to start with no port, with one port for both, or with a port that is not one, and opens no pool', async () => {
     const problemsOf = async (overrides: Partial<ServiceSettings>) => {
       try {
@@ -773,11 +840,11 @@ describe('startService', () => {
     assert.equal(await poolConnections(), 0);
   });
 
-  it('leaves the ports to startService: createService refuses them, and still returns the HTTP/1.1 server without them', async () => {
-    for (const ports of [{ http1Port: 0 }, { http2Port: 0 }]) {
+  it('leaves listening to startService: createService refuses the ports and listenHost, and still returns the HTTP/1.1 server without them', async () => {
+    for (const ports of [{ http1Port: 0 }, { http2Port: 0 }, { listenHost: '127.0.0.1' }]) {
       await assert.rejects(createService(settingsFor(db, issuer, ports)), (error: unknown) => {
         assert.ok(error instanceof ServiceSettingsError);
-        assert.match(error.message, /http1Port and http2Port are startService's settings/);
+        assert.match(error.message, /http1Port, http2Port and listenHost are startService's settings/);
         return true;
       });
     }

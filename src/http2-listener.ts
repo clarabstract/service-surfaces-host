@@ -4,8 +4,9 @@ import { errorDetails, type Logger } from 'graphql-command-runner';
 import { requestPath } from 'node-http-refusal';
 
 /**
- * The Node HTTP/2 server's options. Node leaves the first two open; the rest
- * are Node's defaults, stated so a later Node can't change them unnoticed.
+ * The Node HTTP/2 server's options. Node leaves the first two open. The rest
+ * are Node 26's defaults, and stating them is the point: a later Node can't
+ * then change a limit this service relies on without anyone noticing.
  */
 export const HTTP2_SERVER_OPTIONS = {
   settings: {
@@ -35,7 +36,7 @@ export const HTTP2_IDLE_SESSION_TIMEOUT_MS = 30_000;
 
 export interface Http2Listener {
   readonly server: http2.Http2Server;
-  /** Stops taking sessions and streams; calls in flight finish first. */
+  /** Stops taking sessions and streams; calls in flight finish first. Every call gets the one promise. */
   close(): Promise<void>;
 }
 
@@ -75,7 +76,11 @@ export function createHttp2Listener(
       // Already answered and reset, but still here: Node keeps a stream whose request was left paused with part of
       // its body unread and a reader attached (Yoga and connect-node both leave one so, past the body limit).
       if (stream.closed) return void stream.destroy();
-      logger.warn('ended an HTTP/2 call that was still open after the request timeout', { method: headers[':method'], path: requestPath(headers[':path']) });
+      // Logged only for a call not yet answered. A caller without a token is answered at once, so it can't bring a
+      // line about; it can still hold its refused stream open to here, by never reading the refusal.
+      if (!stream.headersSent) {
+        logger.warn('ended an HTTP/2 call that was still open after the request timeout', { method: headers[':method'], path: requestPath(headers[':path']) });
+      }
       stream.close(http2.constants.NGHTTP2_CANCEL);
     }, requestTimeoutMs);
     stream.once('close', () => clearTimeout(timer));
@@ -85,14 +90,16 @@ export function createHttp2Listener(
     if (error.code !== 'ECONNRESET') logger.warn('an HTTP/2 session failed', { error: errorDetails(error) });
   });
 
+  let closing: Promise<void> | undefined;
   return {
     server,
     close() {
-      return new Promise<void>((resolve) => {
+      closing ??= new Promise<void>((resolve) => {
         if (!server.listening) return resolve();
         server.close(() => resolve());
         for (const session of sessions) session.close();
       });
+      return closing;
     },
   };
 }
