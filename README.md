@@ -488,16 +488,3 @@ carry that issuer, and a stand-in `fetch` for the token check answers the
 https key URL from the local issuer; keys and signatures are real. One embedded
 PostgreSQL 18 cluster runs per test run (needs Node 24 or later for
 `--test-global-setup`) and is stopped with `pg_ctl` at the end.
-
-## Design notes
-
-In the ideas vault (`C:\agents\ideas`):
-
-- `framework/how-it-works/surfaces.md`: "The host", "One execution path", "Error codes"
-- `framework/how-it-works/auth.md`: "One function, each adapter's own hook"
-- `framework/how-it-works/deployment.md`
-
-Spike results it builds on: `C:\agents\solutions\framework-runtime\SPIKES.md`,
-"Reject before parsing" and "The limits". The plan is
-`C:\agents\solutions\framework-runtime\spec\solution-spec.yaml`, component
-`service-surfaces-host`.
