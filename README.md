@@ -33,6 +33,15 @@ A service depends on this package alone: it re-exports what a handler needs
 `TENANT_HEADER` (`'Tenant-Id'`), the header a caller in several tenants names
 one with.
 
+**Links.** For a field of one entity whose type is another entity (or a list
+of them), a handler returns each linked entity's ID, or an object carrying
+at least its `id`; it doesn't have to load the linked entity. Every surface
+gives the caller the ID and nothing else of it: GraphQL as `{ id }`, the
+others as the bare ID. A GraphQL document that selects any other field of a
+linked entity is refused as bad input before anything runs, and a registered
+one stops the service starting. Returning linked entities on request
+(expansion) is not built. The runner's README has the exact rule.
+
 ## Usage
 
 ```ts
@@ -330,7 +339,8 @@ contract:fixture` writes its `proto/` and `gen/` again after a schema change.
 - the tenant wall check fails (`TenantWallError`): a tenant table that
   isn't walled off, or a login that could see past the wall;
 - a surface refuses its options (`TypeError`): a registered GraphQL
-  document that isn't valid, a Connect descriptor that doesn't match the
+  document that isn't valid, runs more than one operation or selects more
+  of a linked entity than its ID, a Connect descriptor that doesn't match the
   schema, an argument REST or MCP can't describe as JSON Schema.
 
 Any pool it opened is ended first.
@@ -466,6 +476,9 @@ hand-written item table (`item.sql`) and real handlers for its six
 operations, and its generated Connect contract (`proto/`, `gen/`).
 `test/db/surfaces.db.test.ts` calls the same query and mutation over all
 five surfaces and checks the host's part in each surface's refusals.
+`test/db/links.db.test.ts` serves a second, table-less fixture
+(`test/fixtures/library`: a book linked to shelves) to check what a link
+gives.
 `test/db/http2.db.test.ts` does the same on `startService`'s HTTP/2 listener
 (Node's `http2` client; native gRPC as hand-framed protobuf messages; a
 client that writes frames by hand for the floods), with both listeners
