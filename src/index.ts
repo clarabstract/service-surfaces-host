@@ -26,6 +26,7 @@ export {
   MASKED_MESSAGE,
   ServiceDefinitionError,
   TenantWallError,
+  IDEMPOTENCY_KEY_TABLE_SQL,
   type Caller,
   type Handler,
   type HandlerContext,

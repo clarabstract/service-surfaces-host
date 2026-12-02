@@ -102,8 +102,10 @@ each one that is on. Only `graphql` is served.
 - `createTokenCheck` refuses the token check settings (`TypeError`);
 - the command runner refuses the service (`ServiceDefinitionError`): the
   operations and handlers don't match one to one (every mismatch named), an
-  operation has an argument named `idempotencyKey` or `tenant`, and the
-  rest of the runner's checks. The runner is built whichever surfaces are
+  operation has an argument named `idempotencyKey` or `tenant`, the
+  idempotency key table is missing (include the re-exported
+  `IDEMPOTENCY_KEY_TABLE_SQL` in the service's migration; see the runner's
+  README), and the rest of the runner's checks. The runner is built whichever surfaces are
   off, so these stop the service even with every surface off;
 - the tenant wall check fails (`TenantWallError`): a tenant table that
   isn't walled off, or a login that could see past the wall;

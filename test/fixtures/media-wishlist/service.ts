@@ -6,16 +6,16 @@ import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { TransactionSql } from 'postgres';
-import { declaredError, decodeId, encodeId, newId, type Handler } from '../../../src/index.ts';
+import { declaredError, decodeId, encodeId, IDEMPOTENCY_KEY_TABLE_SQL, newId, type Handler } from '../../../src/index.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 export const SERVICE_NAME = 'media-wishlist';
 export const SCHEMA_FILES = [path.join(here, 'schema.graphql'), path.join(here, 'framework.graphql')];
 
-/** The item table's SQL, for the given service login. */
+/** The item table's SQL and the runner's idempotency key table, for the given service login. */
 export function itemTableSql(serviceLogin: string): string {
-  return readFileSync(path.join(here, 'item.sql'), 'utf8').replaceAll(':service_login', serviceLogin);
+  return (readFileSync(path.join(here, 'item.sql'), 'utf8') + IDEMPOTENCY_KEY_TABLE_SQL).replaceAll(':service_login', serviceLogin);
 }
 
 interface ItemRow {
