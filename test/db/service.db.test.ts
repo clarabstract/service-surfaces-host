@@ -20,11 +20,13 @@ import {
 } from '../../src/index.ts';
 import { SCHEMA_FILES, SERVICE_NAME, handlers, itemTableSql } from '../fixtures/media-wishlist/service.ts';
 import { createTestDatabase, PACKAGE_ROOT, ROLES, type TestDatabase } from '../support/cluster.ts';
-import { byId, chunk, listen, post, rawRequest, requestHead, type Listening } from '../support/http.ts';
+import { byId, chunk, exchange, listen, post, rawRequest, requestHead, type Listening } from '../support/http.ts';
+import { httpsIssuer, keysFetch, type HttpsIssuer } from '../support/https-issuer.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
 
-const AUDIENCE = 'https://wishlist.example.test';
 const PUBLIC_BASE_URL = 'https://wishlist.example.test';
+/** The service's one audience: its MCP endpoint's address. */
+const AUDIENCE = `${PUBLIC_BASE_URL}/mcp`;
 const READ = `${SERVICE_NAME}:read`;
 const WRITE = `${SERVICE_NAME}:write`;
 const DISCOVERY_PATH = '/.well-known/oauth-protected-resource/mcp';
@@ -52,8 +54,8 @@ interface TokenRequest {
   userId?: string;
 }
 
-/** A token from the local issuer for this service's audience, with both scopes unless told otherwise. */
-function tokens(issuer: LocalIssuer) {
+/** A token from the issuer for this service's audience, with both scopes unless told otherwise. */
+function tokens(issuer: Pick<LocalIssuer, 'issueToken'>) {
   return (request: TokenRequest) =>
     issuer.issueToken({
       audience: request.audience ?? AUDIENCE,
@@ -65,18 +67,26 @@ function tokens(issuer: LocalIssuer) {
     });
 }
 
+/** Settings in test mode, which lets the token check list the local issuer (plain http on loopback). */
 function settingsFor(db: TestDatabase, issuer: LocalIssuer, overrides: Partial<ServiceSettings> = {}): ServiceSettings {
   return {
     serviceName: SERVICE_NAME,
+    mode: 'test',
     schemaFiles: SCHEMA_FILES,
     handlers,
     database: { url: db.url(ROLES.service), max: 8 },
-    tokenCheck: { audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] },
+    tokenCheck: { trustedIssuers: [issuer.trustedIssuer] },
     publicBaseUrl: PUBLIC_BASE_URL,
     graphql: { registeredDocuments: DOCUMENTS },
     logger: memoryLogger(),
     ...overrides,
   };
+}
+
+/** The same settings with no mode at all, so production, and the issuers behind https names. */
+function productionSettingsFor(db: TestDatabase, trusted: readonly HttpsIssuer[], all: readonly HttpsIssuer[], overrides: Partial<ServiceSettings> = {}): ServiceSettings {
+  const { mode: _mode, ...settings } = settingsFor(db, trusted[0]!.local, overrides);
+  return { ...settings, tokenCheck: { trustedIssuers: trusted.map((i) => i.trustedIssuer), fetch: keysFetch(all) } };
 }
 
 async function serviceConnections(superuser: Sql, db: TestDatabase): Promise<number> {
@@ -96,8 +106,8 @@ async function waitFor(check: () => Promise<boolean>, ms = 5000): Promise<boolea
 describe('media-wishlist-service over HTTP, in production mode (the default)', () => {
   let db: TestDatabase;
   let superuser: Sql;
-  let issuer: LocalIssuer;
-  let untrusted: LocalIssuer;
+  let issuer: HttpsIssuer;
+  let untrusted: HttpsIssuer;
   let server: http.Server;
   let http_: Listening;
   let token: ReturnType<typeof tokens>;
@@ -116,8 +126,8 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     db = await createTestDatabase('host_wishlist');
     await db.migrate(itemTableSql(ROLES.service));
     superuser = db.connect(ROLES.superuser);
-    issuer = await startLocalIssuer();
-    untrusted = await startLocalIssuer();
+    issuer = httpsIssuer(await startLocalIssuer({ mode: 'test' }), 'issuer.example.test');
+    untrusted = httpsIssuer(await startLocalIssuer({ mode: 'test' }), 'untrusted.example.test');
     token = tokens(issuer);
     tokenFor['chat-a'] = await token({ tenants: { [householdA]: ['CHAT'] } });
     tokenFor['chat-b'] = await token({ tenants: { [householdB]: ['CHAT'] } });
@@ -131,14 +141,17 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     tokenFor['chat-both-default-b'] = await token({ tenants: { [householdA]: ['CHAT'], [householdB]: ['CHAT'] }, defaultTenant: householdB });
     tokenFor['expired'] = await token({ tenants: { [householdA]: ['CHAT'] }, expiresIn: -60 });
     tokenFor['wrong-audience'] = await token({ tenants: { [householdA]: ['CHAT'] }, audience: 'https://other.example.test' });
+    // The public address itself is not the audience: the MCP endpoint's address is.
+    tokenFor['origin-audience'] = await token({ tenants: { [householdA]: ['CHAT'] }, audience: PUBLIC_BASE_URL });
     tokenFor['untrusted-issuer'] = await tokens(untrusted)({ tenants: { [householdA]: ['CHAT'] } });
-    server = await createService(settingsFor(db, issuer, { logger }));
+    tokenFor['no-tenant'] = await token({ tenants: {} });
+    server = await createService(productionSettingsFor(db, [issuer], [issuer, untrusted], { logger }));
     http_ = await listen(server);
   });
   after(async () => {
     await http_.close();
-    await issuer.close();
-    await untrusted.close();
+    await issuer.local.close();
+    await untrusted.local.close();
     await db.drop();
   });
 
@@ -239,26 +252,26 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.deepEqual(stored.map((r) => r.tenant_id).sort(), [decodeId(householdA), decodeId(householdB)].sort());
   });
 
-  it('runs in the tenant the X-Tenant-Id header names, when the token lists it (uppercase accepted)', async () => {
-    const item = (await post(http_.url, tokenFor['chat-both'], byId('add-item-v1', { title: 'Picked B', kind: 'MOVIE' }), { 'x-tenant-id': householdB })).body.data.addItem.item;
+  it('runs in the tenant the Tenant-Id header names, when the token lists it (uppercase accepted)', async () => {
+    const item = (await post(http_.url, tokenFor['chat-both'], byId('add-item-v1', { title: 'Picked B', kind: 'MOVIE' }), { 'Tenant-Id': householdB })).body.data.addItem.item;
     assert.equal((await rows('Picked B'))[0]?.tenant_id, decodeId(householdB));
-    const upper = await post(http_.url, tokenFor['chat-both'], byId('items-v1'), { 'x-tenant-id': householdB.toUpperCase() });
+    const upper = await post(http_.url, tokenFor['chat-both'], byId('items-v1'), { 'Tenant-Id': householdB.toUpperCase() });
     assert.ok(upper.body.data.items.items.some((i: { id: string }) => i.id === item.id));
-    const inA = await post(http_.url, tokenFor['chat-both'], byId('items-v1'), { 'x-tenant-id': householdA });
+    const inA = await post(http_.url, tokenFor['chat-both'], byId('items-v1'), { 'Tenant-Id': householdA });
     assert.ok(!inA.body.data.items.items.some((i: { id: string }) => i.id === item.id));
   });
 
   it('uses the roles the token gives in the tenant named, not in another', async () => {
-    const titled = await post(http_.url, tokenFor['chat-both'], byId('add-item-v1', { title: 'Role per tenant', kind: 'MOVIE' }), { 'x-tenant-id': householdA });
+    const titled = await post(http_.url, tokenFor['chat-both'], byId('add-item-v1', { title: 'Role per tenant', kind: 'MOVIE' }), { 'Tenant-Id': householdA });
     const id = titled.body.data.addItem.item.id;
-    const inA = await post(http_.url, tokenFor['chat-both'], byId('mark-searching-v1', { id }), { 'x-tenant-id': householdA });
+    const inA = await post(http_.url, tokenFor['chat-both'], byId('mark-searching-v1', { id }), { 'Tenant-Id': householdA });
     assert.equal(inA.body.errors?.[0]?.extensions?.code, 'PERMISSION_DENIED', 'SCRIPT is only in B');
     assert.equal(await status(id), 'new');
   });
 
   it('refuses a tenant the token does not list: 403, and nothing runs', async () => {
     const elsewhere = newWireId();
-    const { status: code, headers, body } = await call('chat-a', 'add-item-v1', { title: 'Not my tenant', kind: 'MOVIE' }, { 'x-tenant-id': elsewhere });
+    const { status: code, headers, body } = await call('chat-a', 'add-item-v1', { title: 'Not my tenant', kind: 'MOVIE' }, { 'Tenant-Id': elsewhere });
     assert.equal(code, 403);
     assert.equal(headers.get('connection'), 'close');
     assert.equal(body.errors[0].extensions.code, 'PERMISSION_DENIED');
@@ -270,10 +283,28 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.equal(code, 400);
     assert.equal(body.errors[0].extensions.code, 'BAD_USER_INPUT');
     assert.equal((await rows('Which tenant')).length, 0);
-    const malformed = await call('chat-a', 'items-v1', undefined, { 'x-tenant-id': 'not-an-id' });
+    const malformed = await call('chat-a', 'items-v1', undefined, { 'Tenant-Id': 'not-an-id' });
     assert.equal(malformed.status, 400);
     await call('chat-both-default-b', 'add-item-v1', { title: 'Default tenant', kind: 'MOVIE' });
     assert.equal((await rows('Default tenant'))[0]?.tenant_id, decodeId(householdB));
+  });
+
+  it('takes the tenant only from Tenant-Id: X-Tenant-Id names nothing', async () => {
+    const ignored = await call('chat-both', 'add-item-v1', { title: 'Old header', kind: 'MOVIE' }, { 'X-Tenant-Id': householdB });
+    assert.equal(ignored.status, 400, 'still no tenant named, so bad input');
+    assert.equal((await rows('Old header')).length, 0);
+    const defaulted = await call('chat-both-default-b', 'add-item-v1', { title: 'Old header ignored', kind: 'MOVIE' }, { 'X-Tenant-Id': householdA });
+    assert.equal(defaulted.status, 200);
+    assert.equal((await rows('Old header ignored'))[0]?.tenant_id, decodeId(householdB), 'the default, not the old header');
+  });
+
+  it('refuses a token that lists no tenant as not allowed, on GraphQL and on any other path alike', async () => {
+    const graphql = await call('no-tenant', 'items-v1');
+    assert.equal(graphql.status, 403);
+    assert.equal(graphql.body.errors[0].extensions.code, 'PERMISSION_DENIED');
+    const elsewhere = await fetch(`${http_.url}/nowhere`, { headers: { authorization: `Bearer ${tokenFor['no-tenant']}` } });
+    assert.equal(elsewhere.status, 403);
+    await elsewhere.arrayBuffer();
   });
 
   it('refuses a role the operation does not allow as not allowed, and nothing changes', async () => {
@@ -302,7 +333,7 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
   });
 
   it('refuses a missing, expired, wrong-audience or untrusted token with 401, and nothing runs', async () => {
-    for (const who of [undefined, 'not-a-token', 'expired', 'wrong-audience', 'untrusted-issuer']) {
+    for (const who of [undefined, 'not-a-token', 'expired', 'wrong-audience', 'origin-audience', 'untrusted-issuer']) {
       const { status: code, headers, body } = await add(who as string, `Refused ${who}`);
       assert.equal(code, 401, who);
       assert.equal(headers.get('www-authenticate'), 'Bearer', who);
@@ -313,7 +344,26 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     }
     const cookieOnly = await post(http_.url, undefined, byId('items-v1'), { cookie: `token=${tokenFor['chat-a']}` });
     assert.equal(cookieOnly.status, 401);
-    assert.equal(untrusted.keyFetches, 0, "the untrusted issuer's keys were never fetched");
+    assert.equal(untrusted.local.keyFetches, 0, "the untrusted issuer's keys were never fetched");
+  });
+
+  it('never runs a write pipelined in the same packet behind a refused request', async () => {
+    const write = JSON.stringify(byId('add-item-v1', { title: 'Pipelined behind a refusal', kind: 'MOVIE' }));
+    const refused = requestHead({ 'Content-Length': '2' }) + '{}';
+    const behind = requestHead({ Authorization: `Bearer ${tokenFor['chat-a']}`, 'Content-Length': String(Buffer.byteLength(write)) }) + write;
+    const result = await exchange(http_.port, [refused + behind], { halfOpen: false, waitMs: 2500 });
+    assert.deepEqual(result.statuses, [401]);
+    assert.equal((await rows('Pipelined behind a refusal')).length, 0);
+  });
+
+  it('gets its 401 to a token-less client that sends its whole body at once', async () => {
+    const size = 4 * 1024 * 1024;
+    const statuses: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const result = await exchange(http_.port, [requestHead({ 'Content-Length': String(size) }), Buffer.alloc(size, 'a')], { halfOpen: false });
+      statuses.push(result.statuses.join(','));
+    }
+    assert.deepEqual(statuses, Array(20).fill('401'));
   });
 
   it('refuses each bad token before reading any of the body (raw socket, body held back)', async () => {
@@ -346,7 +396,7 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.equal(http_.sockets[before]?.bytesRead, Buffer.byteLength(head));
   });
 
-  it('sends 100 Continue to a request with a valid token once its surface reads the body, and runs it', async () => {
+  it('sends 100 Continue to a request with a valid token once its surface has checked the token, and runs it', async () => {
     const body = JSON.stringify(byId('add-item-v1', { title: 'Expect continue', kind: 'MOVIE' }));
     const head = requestHead({ Authorization: `Bearer ${tokenFor['chat-a']}`, 'Content-Length': String(Buffer.byteLength(body)), Expect: '100-continue', Connection: 'close' });
     const result = await rawRequest(http_.port, head, { body, bodyOnContinue: true, waitMs: 4000 });
@@ -393,9 +443,33 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     });
   });
 
-  it('serves nothing else without a token: GraphQL is 401, every other path 404', async () => {
+  const elsewhere = ['/', '/mcp', '/connect', '/rest', '/jsonrpc', '/health', '/graphql/', '/GRAPHQL', '/.well-known/oauth-protected-resource', '/.well-known/openid-configuration'];
+
+  it('serves nothing else without a token: every other request is refused as unauthenticated, whatever it names', async () => {
     assert.equal((await post(http_.url, undefined, byId('items-v1'))).status, 401);
-    for (const target of ['/', '/mcp', '/connect', '/rest', '/jsonrpc', '/health', '/graphql/', '/GRAPHQL', '/.well-known/oauth-protected-resource', '/.well-known/openid-configuration']) {
+    for (const target of elsewhere) {
+      for (const method of ['GET', 'POST', 'OPTIONS']) {
+        const response = await fetch(`${http_.url}${target}`, { method, ...(method === 'POST' ? { body: '{}' } : {}) });
+        await response.arrayBuffer();
+        assert.equal(response.status, 401, `${method} ${target}`);
+        assert.equal(response.headers.get('www-authenticate'), 'Bearer', `${method} ${target}`);
+        assert.equal(response.headers.get('connection'), 'close', `${method} ${target}`);
+      }
+    }
+  });
+
+  it('serves no GraphQL explorer page or CORS preflight answer without a token', async () => {
+    const explorer = await fetch(`${http_.url}/graphql`, { headers: { accept: 'text/html' } });
+    assert.equal(explorer.status, 401);
+    assert.doesNotMatch(await explorer.text(), /<html/i);
+    const preflight = await fetch(`${http_.url}/graphql`, { method: 'OPTIONS', headers: { origin: 'https://elsewhere.example', 'access-control-request-method': 'POST' } });
+    await preflight.arrayBuffer();
+    assert.equal(preflight.status, 401);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), null);
+  });
+
+  it('answers 404 for paths no surface serves when the token is valid', async () => {
+    for (const target of elsewhere) {
       const response = await fetch(`${http_.url}${target}`, { method: 'POST', headers: { authorization: `Bearer ${tokenFor['chat-a']}` }, body: '{}' });
       await response.arrayBuffer();
       assert.equal(response.status, 404, target);
@@ -443,8 +517,8 @@ describe('media-wishlist-service in development mode', () => {
   before(async () => {
     db = await createTestDatabase('host_development');
     await db.migrate(itemTableSql(ROLES.service));
-    issuer = await startLocalIssuer();
-    http_ = await listen(await createService(settingsFor(db, issuer, { graphql: { mode: 'development' } })));
+    issuer = await startLocalIssuer({ mode: 'test' });
+    http_ = await listen(await createService(settingsFor(db, issuer, { mode: 'development' })));
   });
   after(async () => {
     await http_.close();
@@ -461,6 +535,54 @@ describe('media-wishlist-service in development mode', () => {
   });
 });
 
+describe('one mode for the whole service', () => {
+  let db: TestDatabase;
+  let issuer: LocalIssuer;
+  before(async () => {
+    db = await createTestDatabase('host_modes');
+    await db.migrate(itemTableSql(ROLES.service));
+    issuer = await startLocalIssuer({ mode: 'test' });
+  });
+  after(async () => {
+    await issuer.close();
+    await db.drop();
+  });
+
+  it('in test mode, lists the local issuer and runs registered documents only', async () => {
+    const http_ = await listen(await createService(settingsFor(db, issuer, { mode: 'test', publicBaseUrl: 'http://127.0.0.1:9' })));
+    try {
+      const chat = await tokens(issuer)({ tenants: { [newWireId()]: ['CHAT'] }, audience: 'http://127.0.0.1:9/mcp' });
+      assert.equal((await post(http_.url, chat, byId('items-v1'))).status, 200);
+      const sent = await post(http_.url, chat, { query: DOCUMENTS['items-v1'] });
+      assert.equal(sent.status, 400, 'a document sent as text is refused outside development');
+    } finally {
+      await http_.close();
+    }
+  });
+
+  it('outside development and test, whatever else it is called, refuses the plain-http local issuer at startup', async () => {
+    for (const mode of [undefined, 'production', 'staging', 'Development', 'TEST']) {
+      const settings = settingsFor(db, issuer);
+      if (mode === undefined) delete settings.mode;
+      else settings.mode = mode;
+      await assert.rejects(createService(settings), (error: unknown) => error instanceof TypeError && /https/.test(error.message), String(mode));
+    }
+  });
+
+  it('never takes the mode from NODE_ENV', async () => {
+    const saved = process.env['NODE_ENV'];
+    process.env['NODE_ENV'] = 'development';
+    try {
+      const settings = settingsFor(db, issuer);
+      delete settings.mode;
+      await assert.rejects(createService(settings), TypeError);
+    } finally {
+      if (saved === undefined) delete process.env['NODE_ENV'];
+      else process.env['NODE_ENV'] = saved;
+    }
+  });
+});
+
 describe('switching surfaces off', () => {
   let db: TestDatabase;
   let issuer: LocalIssuer;
@@ -468,7 +590,7 @@ describe('switching surfaces off', () => {
   before(async () => {
     db = await createTestDatabase('host_switches');
     await db.migrate(itemTableSql(ROLES.service));
-    issuer = await startLocalIssuer();
+    issuer = await startLocalIssuer({ mode: 'test' });
     chat = await tokens(issuer)({ tenants: { [newWireId()]: ['CHAT'] } });
   });
   after(async () => {
@@ -476,9 +598,10 @@ describe('switching surfaces off', () => {
     await db.drop();
   });
 
-  it('answers 404 for a switched-off GraphQL, the same as an unknown path, even with a valid token', async () => {
+  it('treats a switched-off GraphQL like an unknown path: 401 without a token, 404 with one', async () => {
     const http_ = await listen(await createService(settingsFor(db, issuer, { surfaces: { graphql: false } })));
     try {
+      assert.equal((await post(http_.url, undefined, byId('items-v1'))).status, 401);
       const response = await post(http_.url, chat, byId('items-v1'));
       assert.equal(response.status, 404);
       assert.equal(response.headers.get('connection'), 'close');
@@ -488,10 +611,11 @@ describe('switching surfaces off', () => {
     }
   });
 
-  it('serves no discovery document when MCP is switched off', async () => {
+  it('serves no discovery document when MCP is switched off: its path is like any other', async () => {
     const http_ = await listen(await createService(settingsFor(db, issuer, { surfaces: { mcp: false } })));
     try {
-      assert.equal((await fetch(`${http_.url}${DISCOVERY_PATH}`)).status, 404);
+      assert.equal((await fetch(`${http_.url}${DISCOVERY_PATH}`)).status, 401);
+      assert.equal((await fetch(`${http_.url}${DISCOVERY_PATH}`, { headers: { authorization: `Bearer ${chat}` } })).status, 404);
       assert.equal((await post(http_.url, chat, byId('items-v1'))).status, 200, 'GraphQL is still on');
     } finally {
       await http_.close();
@@ -516,8 +640,8 @@ describe('unexpected failures over HTTP', () => {
   before(async () => {
     db = await createTestDatabase('host_failures');
     await db.migrate(itemTableSql(ROLES.service));
-    issuer = await startLocalIssuer();
-    deadIssuer = await startLocalIssuer();
+    issuer = await startLocalIssuer({ mode: 'test' });
+    deadIssuer = await startLocalIssuer({ mode: 'test' });
     const failing: Handler = async ({ tx, args }) => {
       await tx`insert into item (id, title, kind) values (gen_random_uuid(), ${args.title}, 'movie')`;
       await tx`insert into item (id, title, kind) values (gen_random_uuid(), ${args.title}, 'movie')`;
@@ -527,7 +651,7 @@ describe('unexpected failures over HTTP', () => {
       await createService(
         settingsFor(db, issuer, {
           handlers: { ...handlers, addItem: failing },
-          tokenCheck: { audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer, deadIssuer.trustedIssuer] },
+          tokenCheck: { trustedIssuers: [issuer.trustedIssuer, deadIssuer.trustedIssuer] },
           logger,
         }),
       ),
@@ -575,7 +699,7 @@ describe('createService refuses to start, and nothing listens', () => {
     db = await createTestDatabase('host_refusals');
     await db.migrate(itemTableSql(ROLES.service));
     superuser = db.connect(ROLES.superuser);
-    issuer = await startLocalIssuer();
+    issuer = await startLocalIssuer({ mode: 'test' });
     await mkdir(tmp, { recursive: true });
   });
   after(async () => {
@@ -643,7 +767,11 @@ describe('createService refuses to start, and nothing listens', () => {
       assert.equal(error.problems.length, 3);
       return true;
     });
-    await assert.rejects(createService(settingsFor(db, issuer, { tokenCheck: { audience: AUDIENCE, trustedIssuers: [] } })), TypeError);
+    await assert.rejects(createService(settingsFor(db, issuer, { tokenCheck: { trustedIssuers: [] } })), TypeError);
+    await assert.rejects(
+      createService(settingsFor(db, issuer, { tokenCheck: { trustedIssuers: [issuer.trustedIssuer], audience: AUDIENCE } as never, graphql: { mode: 'development' } as never })),
+      (error: unknown) => error instanceof ServiceSettingsError && error.problems.length === 2,
+    );
     await assert.rejects(
       createService(settingsFor(db, issuer, { graphql: { registeredDocuments: { broken: '{ nope }' } } })),
       (error: unknown) => error instanceof TypeError && /GraphQL surface can't start/.test(error.message),
@@ -657,7 +785,7 @@ describe('closing the server', () => {
     const db = await createTestDatabase('host_close');
     await db.migrate(itemTableSql(ROLES.service));
     const superuser = db.connect(ROLES.superuser);
-    const issuer = await startLocalIssuer();
+    const issuer = await startLocalIssuer({ mode: 'test' });
     try {
       const http_ = await listen(await createService(settingsFor(db, issuer)));
       const chat = await tokens(issuer)({ tenants: { [newWireId()]: ['CHAT'] } });

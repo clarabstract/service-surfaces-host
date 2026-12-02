@@ -1,7 +1,7 @@
 import type postgres from 'postgres';
 import type { Handler, Logger } from 'graphql-command-runner';
-import type { Mode } from 'graphql-surface';
-import type { TokenCheckSettings } from 'jwt-tenant-auth';
+import { runModeOf, type RunMode, type TokenCheckSettings } from 'jwt-tenant-auth';
+import { MCP_PATH } from './login-discovery.ts';
 
 /** The five surfaces a service serves by default. */
 export const SURFACE_NAMES = ['graphql', 'connect', 'mcp', 'rest', 'jsonrpc'] as const;
@@ -15,17 +15,28 @@ export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 /** Settings for the service's Postgres pool: a connection URL, or postgres.js options with an optional `url`. */
 export type DatabaseSettings = string | (postgres.Options<Record<string, postgres.PostgresType>> & { url?: string });
 
+/**
+ * The token check's settings, less the two the host sets itself: the
+ * audience (the MCP endpoint's address, from `publicBaseUrl`) and the mode
+ * (the service's `mode`).
+ */
+export type ServiceTokenCheckSettings = Omit<TokenCheckSettings, 'audience' | 'mode'>;
+
 /** Settings only the GraphQL surface reads. */
 export interface GraphqlSettings {
-  /** `production` (the default) runs only registered documents; `development` runs any document. */
-  mode?: Mode;
-  /** Registered documents, by ID. */
+  /** Registered documents, by ID. Outside development mode only these run. */
   registeredDocuments?: Readonly<Record<string, string>>;
 }
 
 export interface ServiceSettings {
   /** The service's name, which its scopes start with: `<name>:read` and `<name>:write`. */
   serviceName: string;
+  /**
+   * The one mode the whole service runs in, handed to the token check and
+   * to every surface. Exactly `'development'` or `'test'`; anything else, or
+   * nothing, is production. The host never reads the environment for it.
+   */
+  mode?: string;
   /** The service's `schema.graphql` and the framework's `framework.graphql`. */
   schemaFiles: readonly string[];
   /** One handler per query and mutation in the schema, keyed by operation name. */
@@ -34,12 +45,14 @@ export interface ServiceSettings {
   database: DatabaseSettings;
   /** Which database schemas the startup wall check covers. Every non-system schema by default. */
   databaseSchemas?: readonly string[];
-  /** Handed to jwt-tenant-auth's `createTokenCheck`: audience, trusted issuers, tenant header. */
-  tokenCheck: TokenCheckSettings;
+  /** Handed to jwt-tenant-auth's `createTokenCheck` with the audience and mode added: the trusted issuers. */
+  tokenCheck: ServiceTokenCheckSettings;
   /**
    * Where callers reach the service: an origin with no path, such as
-   * `https://wishlist.example.org`. https, or http on loopback only. The
-   * login discovery document names `<publicBaseUrl>/mcp` as the resource.
+   * `https://wishlist.example.org`. https; plain http only to a loopback
+   * address, and only in development or test mode. The MCP endpoint's
+   * address, `<publicBaseUrl>/mcp`, is the service's one audience, and the
+   * login discovery document names it as the resource.
    */
   publicBaseUrl: string;
   /** Switch a surface off with `false`. Every surface is on when left out. */
@@ -52,15 +65,18 @@ export interface ServiceSettings {
 
 export interface ReadSettings {
   serviceName: string;
+  mode: RunMode;
   surfacesOn: ReadonlySet<SurfaceName>;
   /** The origin callers use, without a trailing slash. */
   publicOrigin: string;
+  /** The service's one audience: the MCP endpoint's address. */
+  audience: string;
   maxRequestBodySize: number;
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-function readPublicOrigin(given: unknown, problems: string[]): string {
+function readPublicOrigin(given: unknown, mode: RunMode, problems: string[]): string {
   if (typeof given !== 'string') {
     problems.push('publicBaseUrl must be the URL callers reach the service at, such as https://wishlist.example.org');
     return '';
@@ -73,8 +89,8 @@ function readPublicOrigin(given: unknown, problems: string[]): string {
     return '';
   }
   const loopback = LOOPBACK_HOSTS.has(url.hostname) || /^127\.\d+\.\d+\.\d+$/.test(url.hostname);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
-    problems.push('publicBaseUrl must use https (http only on loopback)');
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback && mode !== 'production')) {
+    problems.push('publicBaseUrl must use https (http only on loopback, in development or test mode)');
   }
   if (url.username || url.password) problems.push('publicBaseUrl must not carry a user name or password');
   // Every surface is routed at the root of the origin, so a path here would
@@ -83,6 +99,22 @@ function readPublicOrigin(given: unknown, problems: string[]): string {
     problems.push('publicBaseUrl must be an origin with no path, query or fragment');
   }
   return url.origin;
+}
+
+/** Settings the host sets itself, or that are set once for the whole service, refused where they no longer belong. */
+function misplacedSettings(settings: ServiceSettings, problems: string[]): void {
+  const tokenCheck = settings.tokenCheck as unknown as Record<string, unknown>;
+  if (tokenCheck !== null && typeof tokenCheck === 'object') {
+    if ('audience' in tokenCheck) {
+      problems.push(`tokenCheck.audience is not a setting: the audience is the MCP endpoint's address, <publicBaseUrl>${MCP_PATH}`);
+    }
+    if ('mode' in tokenCheck) problems.push('tokenCheck.mode is not a setting: set mode once, at the top of the settings');
+    if ('tenantHeader' in tokenCheck) problems.push('tokenCheck.tenantHeader is not a setting: the tenant is always named in the Tenant-Id header');
+  }
+  const graphql = settings.graphql as unknown as Record<string, unknown> | undefined;
+  if (graphql !== null && typeof graphql === 'object' && 'mode' in graphql) {
+    problems.push('graphql.mode is not a setting: set mode once, at the top of the settings');
+  }
 }
 
 /** Checks the plain-data settings. Returns what the host needs, or every problem found. */
@@ -95,7 +127,9 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
   if (typeof serviceName !== 'string' || !/^[^\s:]+$/.test(serviceName)) {
     problems.push('serviceName must be a non-empty name with no spaces or colons');
   }
-  const publicOrigin = readPublicOrigin(settings.publicBaseUrl, problems);
+  // Fail closed: only the exact names give development or test.
+  const mode = runModeOf(settings.mode);
+  const publicOrigin = readPublicOrigin(settings.publicBaseUrl, mode, problems);
 
   const surfacesOn = new Set<SurfaceName>(SURFACE_NAMES);
   const switches = settings.surfaces ?? {};
@@ -118,10 +152,12 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
     problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
   }
   if (settings.tokenCheck === null || typeof settings.tokenCheck !== 'object') {
-    problems.push('tokenCheck must be the token check settings: audience, trustedIssuers and optionally tenantHeader');
+    problems.push('tokenCheck must be the token check settings: trustedIssuers');
   }
+  misplacedSettings(settings, problems);
   if ('authenticate' in settings) {
     problems.push('authenticate is not a setting: the host builds the token check from tokenCheck');
   }
-  return { read: { serviceName, surfacesOn, publicOrigin, maxRequestBodySize }, problems };
+  const audience = publicOrigin ? `${publicOrigin}${MCP_PATH}` : '';
+  return { read: { serviceName, mode, surfacesOn, publicOrigin, audience, maxRequestBodySize }, problems };
 }

@@ -18,7 +18,9 @@ operations, serves no surface and verifies no tokens itself.
 
 A service depends on this package alone: it re-exports what a handler needs
 (`Handler`, `HandlerContext`, `declaredError`, `newId`, `newWireId`,
-`encodeId`, `decodeId`, `Caller`, `Logger`) and the settings types.
+`encodeId`, `decodeId`, `Caller`, `Logger`), the settings types, and
+`TENANT_HEADER` (`'Tenant-Id'`), the header a caller in several tenants names
+one with.
 
 ## Usage
 
@@ -30,12 +32,12 @@ const server = await createService({
   schemaFiles: ['spec/schema.graphql', 'spec/framework.graphql'],
   handlers,                                       // exactly one per query and mutation
   database: { url: process.env.DATABASE_URL, max: 5 }, // the service's own login, which owns no tables
-  tokenCheck: {                                   // handed to jwt-tenant-auth's createTokenCheck
-    audience: 'https://wishlist.example.org',
+  tokenCheck: {                                   // handed to jwt-tenant-auth's createTokenCheck, with the audience and mode added
     trustedIssuers: [{ issuer: 'https://example.eu.auth0.com/', keysUrl: 'https://example.eu.auth0.com/.well-known/jwks.json', claims: { provider: 'auth0', namespace: 'https://example.org/' } }],
   },
-  publicBaseUrl: 'https://wishlist.example.org',
-  graphql: { registeredDocuments },               // mode: 'production' unless told otherwise
+  publicBaseUrl: 'https://wishlist.example.org',  // tokens must name https://wishlist.example.org/mcp as their audience
+  graphql: { registeredDocuments },
+  // mode: 'development',                         // production unless exactly 'development' or 'test'
 });
 server.listen(8080);
 ```
@@ -47,14 +49,15 @@ type SurfaceName = 'graphql' | 'connect' | 'mcp' | 'rest' | 'jsonrpc';
 
 interface ServiceSettings {
   serviceName: string;
+  mode?: string;                                  // 'development' or 'test', exactly; anything else is production
   schemaFiles: readonly string[];
   handlers: Readonly<Record<string, Handler>>;
   database: string | (postgres.Options & { url?: string });
   databaseSchemas?: readonly string[];            // what the wall check covers; every non-system schema by default
-  tokenCheck: TokenCheckSettings;                 // audience, trustedIssuers, tenantHeader (default X-Tenant-Id)
-  publicBaseUrl: string;                          // an origin: https, or http on loopback only; no path
+  tokenCheck: ServiceTokenCheckSettings;          // jwt-tenant-auth's settings without audience and mode
+  publicBaseUrl: string;                          // an origin, no path: https; http on loopback only in development or test
   surfaces?: Partial<Record<SurfaceName, boolean>>; // false switches one off; all on by default
-  graphql?: { mode?: 'production' | 'development'; registeredDocuments?: Readonly<Record<string, string>> };
+  graphql?: { registeredDocuments?: Readonly<Record<string, string>> };
   maxRequestBodySize?: number;                    // bytes, every surface; 1 MiB by default
   logger?: { error(message, details?): void; warn(message, details?): void }; // console by default
 }
@@ -62,6 +65,22 @@ interface ServiceSettings {
 
 Each surface that takes settings of its own gets its own optional key, as
 `graphql` does.
+
+**One mode.** `mode` is read once, from the settings only (never from
+`NODE_ENV` or any other environment variable), and the same value goes to
+the token check and to every surface. Exactly `'development'` or `'test'`
+selects that mode; anything else, a missing value or `'Development'`
+included, is production. In production the token check takes only https
+issuers, and the GraphQL surface runs registered documents only; it runs any
+document only in development. Test mode is production in every way but the
+token check's and `publicBaseUrl`'s: it allows a plain-http issuer on a loopback address, such as
+jwt-tenant-auth's local issuer.
+
+**One audience.** The token check's audience is the MCP endpoint's address,
+`publicBaseUrl` + `/mcp`, the `resource` of the login discovery document. A
+token for the bare origin is refused.
+
+**The tenant header** is `Tenant-Id`, fixed. `X-Tenant-Id` is ignored.
 
 **Surfaces not built yet:** `connect`, `mcp`, `rest` and `jsonrpc`. Their
 switches are accepted and are on by default, but nothing is mounted for
@@ -74,8 +93,11 @@ each one that is on. Only `graphql` is served.
 
 - the plain settings can't be served (`ServiceSettingsError`, every problem
   listed): a bad service name or body limit, an unknown surface name, a
-  `publicBaseUrl` that isn't an https origin, or an `authenticate` setting
-  (the host builds the one token check itself);
+  `publicBaseUrl` that isn't an https origin (outside development and test),
+  an `authenticate` setting (the host builds the one token check itself), or
+  a setting the host sets itself or that is set once for the service:
+  `tokenCheck.audience`, `tokenCheck.mode`, `tokenCheck.tenantHeader`,
+  `graphql.mode`;
 - `createTokenCheck` refuses the token check settings (`TypeError`);
 - the command runner refuses the service (`ServiceDefinitionError`): the
   operations and handlers don't match one to one (every mismatch named), an
@@ -83,7 +105,8 @@ each one that is on. Only `graphql` is served.
   rest of the runner's checks. The runner is built whichever surfaces are
   off, so these stop the service even with every surface off;
 - the tenant wall check fails (`TenantWallError`): a tenant table that
-  isn't walled off, or a login that could see past the wall;
+  isn't walled off, a login that could see past the wall, or a login that
+  isn't read-only by default (`ALTER ROLE <login> SET default_transaction_read_only = on`);
 - the GraphQL surface refuses its settings (`TypeError`), such as a
   registered document that isn't valid.
 
@@ -93,17 +116,25 @@ Any pool it opened is ended first.
 
 It only routes, and never reads a body:
 
-| Request target's path | Answer |
+| Request | Answer |
 | --- | --- |
 | `/graphql`, with GraphQL on | the GraphQL surface (`graphql-surface`), which checks the token before reading the body |
-| `/.well-known/oauth-protected-resource/mcp`, with MCP on | the login discovery document, without a token (GET and HEAD; 405 otherwise) |
-| anything else, or a surface switched off | 404, empty, `Connection: close` |
+| GET or HEAD `/.well-known/oauth-protected-resource/mcp`, with MCP on | the login discovery document, without a token |
+| anything else (another path or method, a surface switched off, `*`), without a valid token | 401, `WWW-Authenticate: Bearer`, `{"message":"A valid bearer token is required."}` |
+| the same with a valid token | 404, empty (405 with `Allow: GET, HEAD` for another method at the discovery path) |
+
+So only the login discovery document is served without a token; every other
+request is refused alike, whatever it names. The router checks the token
+itself (with the one token check) only for requests no surface serves; the
+token check's other refusals are 403 or 400 with its message, and a fault of
+the token check itself a masked 500. Every one of these answers carries
+`Connection: close`.
 
 Paths are compared exactly and case-sensitively, after cutting the query
 string and nothing else: nothing is decoded or normalised. So `/graphql/`,
 `/graphql/x`, `/GRAPHQL`, `/%67raphql`, `//graphql`, `/./graphql`,
-`/x/../graphql` and `/graphql;a=b` are 404. A target that isn't
-origin-form (an absolute `http://host/graphql`, or `*`) is 404 too.
+`/x/../graphql` and `/graphql;a=b` are served by no surface. Nor is a
+target that isn't origin-form (an absolute `http://host/graphql`, or `*`).
 `test/unit/router.test.ts` lists every case tested.
 
 **The login discovery document** is OAuth 2.0 Protected Resource Metadata
@@ -123,7 +154,8 @@ without a token:
 
 `authorization_servers` is the token check's `trustedIssuers`, as given.
 The MCP surface itself, and its 401 challenge pointing here, aren't built
-yet, so for now the document names an endpoint that answers 404.
+yet, so for now the document names an endpoint that answers 401, or 404
+with a token.
 
 ## Failures outside an operation
 
@@ -144,10 +176,16 @@ yet, so for now the document names an endpoint that answers 404.
   valid token can't hold a body open for minutes.
 - **`Expect: 100-continue`:** Node answers `100 Continue` before any
   handler runs unless the server listens for `checkContinue`, which invites
-  a caller without a token to send its body. The host listens, routes the
-  request as usual, and sends `100 Continue` only when something starts
-  reading the body, which the GraphQL surface does only after its token
-  check. A tokenless request gets its 401 and no `100 Continue`.
+  a caller without a token to send its body. The host listens and routes
+  the request as usual. The GraphQL surface sends `100 Continue` after its
+  token check; the router never sends one. A refused request gets its
+  answer and no `100 Continue`.
+- **After a refusal** (any answer with `Connection: close`) the host and the
+  surface send their FIN, discard what the client keeps sending for at most
+  1 s and 1 MiB without parsing it, then close, so a client that sends its
+  whole body at once still gets the answer. A request pipelined behind a
+  refused one is never routed, and pipelined requests are routed one at a
+  time, in order.
 - Closing the server ends the database pool.
 
 ## Tests
@@ -170,7 +208,10 @@ The tests serve media-wishlist-service from its spec (copied into
 `test/fixtures/media-wishlist`: `schema.graphql`, `framework.graphql`,
 `entities/item.yaml`; refresh them by hand when the spec changes) with a
 hand-written item table (`item.sql`) and real handlers for its six
-operations. Tokens come from jwt-tenant-auth's local issuer. One embedded
+operations. Tokens come from jwt-tenant-auth's local issuer. The production
+tests give it an https name (`test/support/https-issuer.ts`): its tokens
+carry that issuer, and a stand-in `fetch` for the token check answers the
+https key URL from the local issuer; keys and signatures are real. One embedded
 PostgreSQL 18 cluster runs per test run (needs Node 24 or later for
 `--test-global-setup`) and is stopped with `pg_ctl` at the end.
 

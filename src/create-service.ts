@@ -5,7 +5,7 @@ import { createCommandRunner, loadTypeDefs, type Logger } from 'graphql-command-
 import { createGraphqlSurface } from 'graphql-surface';
 import { createTokenCheck } from 'jwt-tenant-auth';
 import { loginDiscovery } from './login-discovery.ts';
-import { continueWhenBodyIsRead, createRouter, type Mount } from './router.ts';
+import { createRouter, type Mount } from './router.ts';
 import { BUILT_SURFACES, readSettings, type DatabaseSettings, type ServiceSettings } from './settings.ts';
 
 export const REQUEST_TIMEOUT_MS = 30_000;
@@ -65,8 +65,10 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
   const logger = settings.logger ?? consoleLogger;
   if (problems.length) throw new ServiceSettingsError(problems);
 
-  // Throws a TypeError for token check settings that can't work.
-  const tokenCheck = createTokenCheck(settings.tokenCheck);
+  // One mode and one audience for the whole service, set here and nowhere
+  // else. Throws a TypeError for token check settings that can't work, such
+  // as a plain-http issuer outside development and test.
+  const tokenCheck = createTokenCheck({ ...settings.tokenCheck, audience: read.audience, mode: read.mode });
   const typeDefs = await loadTypeDefs(settings.schemaFiles);
 
   // The runner is built whichever surfaces are off, so a handler mismatch or
@@ -87,7 +89,7 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
         createGraphqlSurface({
           runner,
           authenticate: tokenCheck.authenticate,
-          ...(settings.graphql?.mode !== undefined ? { mode: settings.graphql.mode } : {}),
+          mode: read.mode,
           ...(settings.graphql?.registeredDocuments !== undefined ? { registeredDocuments: settings.graphql.registeredDocuments } : {}),
           maxRequestBodySize: read.maxRequestBodySize,
           logger,
@@ -107,15 +109,13 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
   const discovery = read.surfacesOn.has('mcp')
     ? loginDiscovery({ publicOrigin: read.publicOrigin, trustedIssuers: tokenCheck.trustedIssuers, serviceName: read.serviceName })
     : null;
-  const route = createRouter({ mounts, discovery, logger });
+  const route = createRouter({ mounts, discovery, authenticate: tokenCheck.authenticate, logger });
 
   const server = http.createServer({ requestTimeout: REQUEST_TIMEOUT_MS }, route);
-  // With a listener here Node no longer answers `100 Continue` by itself, so a
-  // caller without a token isn't invited to send its body.
-  server.on('checkContinue', (req, res) => {
-    continueWhenBodyIsRead(req, res);
-    route(req, res);
-  });
+  // With a listener here Node no longer answers `100 Continue` by itself. The
+  // request is routed like any other, and only a surface that has checked
+  // the token tells the caller to go on.
+  server.on('checkContinue', route);
   server.on('clientError', (error, socket) => answerClientError(error as Error & { code?: string }, socket, logger));
   server.once('close', () => {
     void sql.end({ timeout: 5 });

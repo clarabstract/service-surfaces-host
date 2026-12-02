@@ -8,7 +8,7 @@ const base = {
   schemaFiles: [],
   handlers: {},
   database: 'postgres://nobody@127.0.0.1/none',
-  tokenCheck: { audience: 'https://wishlist.example.test', trustedIssuers: [] },
+  tokenCheck: { trustedIssuers: [] },
   publicBaseUrl: 'https://wishlist.example.test',
 } satisfies ServiceSettings;
 
@@ -45,11 +45,56 @@ describe('readSettings', () => {
 
   it('refuses a public base URL that is not an https origin', () => {
     for (const bad of ['http://wishlist.example.test', 'https://wishlist.example.test/api', 'https://wishlist.example.test/?x', 'https://u:p@wishlist.example.test', 'not a url', undefined]) {
-      assert.ok(problemsOf({ publicBaseUrl: bad }).some((p) => p.startsWith('publicBaseUrl')), String(bad));
+      for (const mode of [undefined, 'development', 'test']) {
+        assert.ok(problemsOf({ publicBaseUrl: bad, mode }).some((p) => p.startsWith('publicBaseUrl')), `${bad} in ${mode}`);
+      }
     }
-    for (const good of ['https://wishlist.example.test/', 'http://127.0.0.1:8080', 'http://localhost:3000', 'http://[::1]:3000']) {
-      assert.deepEqual(problemsOf({ publicBaseUrl: good }), [], good);
+    assert.deepEqual(problemsOf({ publicBaseUrl: 'https://wishlist.example.test/' }), []);
+  });
+
+  it('allows a plain-http loopback public base URL only in development or test mode', () => {
+    for (const loopback of ['http://127.0.0.1:8080', 'http://localhost:3000', 'http://[::1]:3000']) {
+      for (const mode of ['development', 'test']) assert.deepEqual(problemsOf({ publicBaseUrl: loopback, mode }), [], `${loopback} in ${mode}`);
+      for (const mode of [undefined, 'production', 'staging', 'Test']) {
+        assert.ok(problemsOf({ publicBaseUrl: loopback, mode }).some((p) => p.startsWith('publicBaseUrl')), `${loopback} in ${mode}`);
+      }
     }
+  });
+
+  it('runs in production unless the mode is exactly development or test', () => {
+    assert.equal(readSettings(base).read.mode, 'production');
+    for (const mode of ['development', 'test']) assert.equal(readSettings({ ...base, mode }).read.mode, mode);
+    for (const mode of ['production', 'Development', ' test', 'dev', '', 'staging', 1, null]) {
+      assert.equal(readSettings({ ...base, mode } as ServiceSettings).read.mode, 'production', String(mode));
+    }
+  });
+
+  it('never reads NODE_ENV or any other environment variable for the mode', () => {
+    const saved = process.env['NODE_ENV'];
+    process.env['NODE_ENV'] = 'development';
+    try {
+      assert.equal(readSettings(base).read.mode, 'production');
+    } finally {
+      if (saved === undefined) delete process.env['NODE_ENV'];
+      else process.env['NODE_ENV'] = saved;
+    }
+  });
+
+  it('makes the MCP endpoint’s address the one audience', () => {
+    assert.equal(readSettings(base).read.audience, 'https://wishlist.example.test/mcp');
+    assert.equal(readSettings({ ...base, publicBaseUrl: 'https://wishlist.example.test/' }).read.audience, 'https://wishlist.example.test/mcp');
+  });
+
+  it('refuses settings the host sets itself or that are set once for the service', () => {
+    const problems = problemsOf({
+      tokenCheck: { trustedIssuers: [], audience: 'https://wishlist.example.test', mode: 'development', tenantHeader: 'X-Tenant-Id' },
+      graphql: { mode: 'development' },
+    });
+    assert.equal(problems.length, 4);
+    assert.match(problems.join('\n'), /tokenCheck\.audience is not a setting/);
+    assert.match(problems.join('\n'), /tokenCheck\.mode is not a setting/);
+    assert.match(problems.join('\n'), /tokenCheck\.tenantHeader is not a setting.*Tenant-Id/);
+    assert.match(problems.join('\n'), /graphql\.mode is not a setting/);
   });
 
   it('refuses a body limit that is not a whole number of bytes', () => {

@@ -1,15 +1,18 @@
-// The router on its own, behind a real Node server, with stand-in surfaces:
-// which request targets reach which surface, and what a failing surface
-// sends back.
+// The router on its own, behind a real Node server, with stand-in surfaces
+// and a stand-in token check: which request targets reach which surface,
+// what a request no surface serves gets with and without a valid token, and
+// what a failing surface sends back.
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import type { AuthenticateResult, RequestHeaders } from 'jwt-tenant-auth';
 import { createRouter, requestPath, type Mount } from '../../src/router.ts';
 import { loginDiscovery } from '../../src/login-discovery.ts';
-import { listen, rawRequest, type Listening } from '../support/http.ts';
+import { exchange, listen, rawRequest, type Listening } from '../support/http.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
 
 const DISCOVERY = '/.well-known/oauth-protected-resource/mcp';
+const MiB = 1024 * 1024;
 
 /** A surface that records each target it is handed and answers 200. */
 function recordingMount(path: string, seen: string[]): Mount {
@@ -20,6 +23,27 @@ function recordingMount(path: string, seen: string[]): Mount {
       res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '7' }).end('mounted');
     },
   };
+}
+
+/** `valid` is a caller; `no-tenant` is refused as not allowed; `throws` is a fault of the token check. */
+function standInAuthenticate() {
+  const seen: (string | null)[] = [];
+  const authenticate = async (headers: RequestHeaders): Promise<AuthenticateResult> => {
+    const authorization = headers.get('authorization');
+    seen.push(authorization);
+    if (authorization === 'Bearer valid') return { ok: true, caller: { userId: 'u', tenantId: 't', roles: [], scopes: [] } };
+    if (authorization === 'Bearer no-tenant') return { ok: false, outcome: 'notAllowed', message: 'The token lists no tenant.' };
+    if (authorization === 'Bearer throws') throw new Error('issuer keys unavailable: https://issuer.example/jwks.json');
+    return { ok: false, outcome: 'unauthenticated', message: 'A valid bearer token is required.' };
+  };
+  return { authenticate, seen };
+}
+
+/** A server that routes both `request` and `checkContinue`, as the host's does. */
+function serverFor(route: ReturnType<typeof createRouter>): http.Server {
+  const server = http.createServer(route);
+  server.on('checkContinue', route);
+  return server;
 }
 
 describe('requestPath', () => {
@@ -40,6 +64,7 @@ describe('the router', () => {
   let http_: Listening;
   const seen: string[] = [];
   const logger = memoryLogger();
+  const auth = standInAuthenticate();
   const discovery = loginDiscovery({ publicOrigin: 'https://wishlist.example.test', trustedIssuers: ['https://issuer.example/'], serviceName: 'media-wishlist' });
 
   before(async () => {
@@ -63,83 +88,120 @@ describe('the router', () => {
         throw new Error('secret detail after headers');
       },
     };
-    const route = createRouter({ mounts: [recordingMount('/graphql', seen), throwsSync, rejects, rejectsAfterHeaders], discovery, logger });
-    http_ = await listen(http.createServer(route));
+    const route = createRouter({ mounts: [recordingMount('/graphql', seen), throwsSync, rejects, rejectsAfterHeaders], discovery, authenticate: auth.authenticate, logger });
+    http_ = await listen(serverFor(route));
   });
   after(async () => {
     await http_.close();
   });
 
-  const get = async (target: string, method = 'GET', close = true) => {
+  const get = async (target: string, method = 'GET', options: { close?: boolean; token?: string } = {}) => {
+    const { close = true, token } = options;
     const before = seen.length;
-    const result = await rawRequest(http_.port, `${method} ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\n${close ? 'Connection: close\r\n' : ''}\r\n`, { waitMs: 1500 });
+    const head = `${method} ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\n${token ? `Authorization: Bearer ${token}\r\n` : ''}${close ? 'Connection: close\r\n' : ''}\r\n`;
+    const result = await rawRequest(http_.port, head, { waitMs: 1500 });
     return { ...result, reached: seen.length > before ? seen.at(-1) : undefined };
   };
 
-  it('sends the exact path to its surface, with or without a query string', async () => {
+  it('sends the exact path to its surface, with or without a query string, and leaves the token to it', async () => {
+    const checks = auth.seen.length;
     for (const target of ['/graphql', '/graphql?x=1', '/graphql?', '/graphql?x=/health', '/graphql?a=/graphql/../x']) {
       const result = await get(target);
       assert.equal(result.status, 200, target);
       assert.equal(result.reached, target, target);
     }
+    assert.equal(auth.seen.length, checks, 'the router checked no token for a mounted path');
   });
 
-  it('answers 404 with Connection: close, and never calls a surface, for every other target', async () => {
-    const targets = [
-      '/',
-      '/graphql/',
-      '/graphql/x',
-      '/graphqlx',
-      '/GRAPHQL',
-      '/Graphql',
-      '/%67raphql',
-      '/%2Fgraphql',
-      '/graphql%2F',
-      '/graphql%3F',
-      '/graphql%00',
-      '//graphql',
-      '///graphql',
-      '/./graphql',
-      '/x/../graphql',
-      '/graphql/.',
-      '/graphql;a=b',
-      '/x?/graphql',
-      'http://127.0.0.1/graphql',
-      'HTTP://127.0.0.1/graphql',
-      '/mcp',
-      '/__proto__',
-      '/constructor',
-      '/hasOwnProperty',
-      '/.well-known/oauth-protected-resource',
-      '/.well-known/oauth-protected-resource/',
-      '/.well-known/oauth-protected-resource/mcp/',
-      '/.well-known/oauth-protected-resource/MCP',
-      '/.well-known/oauth-protected-resource/%6Dcp',
-      '/.well-known//oauth-protected-resource/mcp',
-      '/.well-known/oauth-authorization-server',
-    ];
-    for (const target of targets) {
-      const result = await get(target, 'GET', false);
+  const unserved = [
+    '/',
+    '/graphql/',
+    '/graphql/x',
+    '/graphqlx',
+    '/GRAPHQL',
+    '/Graphql',
+    '/%67raphql',
+    '/%2Fgraphql',
+    '/graphql%2F',
+    '/graphql%3F',
+    '/graphql%00',
+    '//graphql',
+    '///graphql',
+    '/./graphql',
+    '/x/../graphql',
+    '/graphql/.',
+    '/graphql;a=b',
+    '/x?/graphql',
+    'http://127.0.0.1/graphql',
+    'HTTP://127.0.0.1/graphql',
+    '/mcp',
+    '/health',
+    '/__proto__',
+    '/constructor',
+    '/hasOwnProperty',
+    '/.well-known/oauth-protected-resource',
+    '/.well-known/oauth-protected-resource/',
+    '/.well-known/oauth-protected-resource/mcp/',
+    '/.well-known/oauth-protected-resource/MCP',
+    '/.well-known/oauth-protected-resource/%6Dcp',
+    '/.well-known//oauth-protected-resource/mcp',
+    '/.well-known/oauth-authorization-server',
+    '/.well-known/openid-configuration',
+  ];
+
+  it('refuses every target no surface serves as unauthenticated without a token, all with the same answer', async () => {
+    const answers = new Set<string>();
+    for (const target of unserved) {
+      for (const method of ['GET', 'POST', 'OPTIONS', 'DELETE']) {
+        const result = await get(target, method, { close: false });
+        assert.equal(result.reached, undefined, `${method} ${target} reached a surface`);
+        assert.equal(result.status, 401, `${method} ${target}`);
+        answers.add(`${result.head.replace(/\r\ndate: [^\r]*/i, '')}\r\n\r\n${result.text}`);
+      }
+    }
+    assert.equal(answers.size, 1, [...answers].join('\n---\n'));
+    const [answer] = answers;
+    assert.match(answer!, /\r\nwww-authenticate: Bearer\r\n/i);
+    assert.match(answer!, /\r\nconnection: close\r\n/i);
+    assert.match(answer!, /\r\n\r\n\{"message":"A valid bearer token is required\."\}$/);
+  });
+
+  it('answers 404, and never calls a surface, for every target no surface serves when the token is valid', async () => {
+    for (const target of unserved) {
+      const result = await get(target, 'GET', { close: false, token: 'valid' });
       assert.equal(result.reached, undefined, `${target} reached a surface`);
       assert.equal(result.status, 404, target);
       assert.match(result.head, /\r\nconnection: close/i, target);
     }
   });
 
-  it('answers 404 to the asterisk form, and to a POST anywhere unknown', async () => {
-    assert.equal((await get('*', 'OPTIONS')).status, 404);
-    assert.equal((await get('/nothing', 'POST')).status, 404);
+  it('refuses the asterisk form and anything unknown the same way: 401 without a token, 404 with one', async () => {
+    assert.equal((await get('*', 'OPTIONS')).status, 401);
+    assert.equal((await get('/nothing', 'POST')).status, 401);
+    assert.equal((await get('*', 'OPTIONS', { token: 'valid' })).status, 404);
+    assert.equal((await get('/nothing', 'POST', { token: 'valid' })).status, 404);
+  });
+
+  it('passes on the token check’s other refusals, and masks its failures', async () => {
+    const notAllowed = await get('/nothing', 'GET', { token: 'no-tenant' });
+    assert.equal(notAllowed.status, 403);
+    assert.deepEqual(JSON.parse(notAllowed.text), { message: 'The token lists no tenant.' });
+    const failed = await get('/nothing', 'GET', { token: 'throws' });
+    assert.equal(failed.status, 500);
+    assert.deepEqual(JSON.parse(failed.text), { message: 'Unexpected error.' });
+    assert.doesNotMatch(failed.raw, /issuer|jwks/);
+    assert.ok(logger.entries.some((e) => e.message === 'authenticate failed' && JSON.stringify(e.details).includes('issuer keys unavailable')));
   });
 
   it("never reaches a surface with a target Node's parser refuses", async () => {
     for (const target of ['/graphql#frag', '/gra phql', '/graphql\x01']) {
       const result = await get(target);
       assert.equal(result.reached, undefined, JSON.stringify(target));
-      assert.ok(result.status === 400 || result.status === 404, `${JSON.stringify(target)}: ${result.status}`);
+      assert.ok(result.status === 400 || result.status === 401, `${JSON.stringify(target)}: ${result.status}`);
     }
   });
 
-  it('serves the login discovery document at its path, with or without a query string, and HEAD', async () => {
+  it('serves the login discovery document without a token, with or without a query string, and HEAD', async () => {
     for (const target of [DISCOVERY, `${DISCOVERY}?x=1`]) {
       const result = await get(target);
       assert.equal(result.status, 200, target);
@@ -151,11 +213,14 @@ describe('the router', () => {
     assert.equal(head.text, '');
   });
 
-  it('refuses other methods on the discovery document with 405', async () => {
-    const result = await get(DISCOVERY, 'POST');
-    assert.equal(result.status, 405);
-    assert.match(result.head, /allow: GET, HEAD/i);
-    assert.match(result.head, /connection: close/i);
+  it('serves nothing else at the discovery path: other methods are 401 without a token, 405 with one', async () => {
+    for (const method of ['POST', 'PUT', 'DELETE', 'OPTIONS']) {
+      assert.equal((await get(DISCOVERY, method)).status, 401, method);
+      const result = await get(DISCOVERY, method, { token: 'valid' });
+      assert.equal(result.status, 405, method);
+      assert.match(result.head, /allow: GET, HEAD/i);
+      assert.match(result.head, /connection: close/i);
+    }
   });
 
   it('never reads a body sent with the discovery document request: it closes instead', async () => {
@@ -165,6 +230,53 @@ describe('the router', () => {
     assert.equal(result.status, 200);
     assert.match(result.head, /connection: close/i);
     assert.equal(http_.sockets[before]?.bytesRead, Buffer.byteLength(head));
+  });
+
+  it('gets its 401 to a token-less client that sends a large body at once, reading at most 1 MiB for at most a second', async () => {
+    for (const size of [2000, 8 * MiB]) {
+      const head = `POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${size}\r\n\r\n`;
+      const statuses: string[] = [];
+      for (let i = 0; i < 30; i++) statuses.push((await exchange(http_.port, [head, Buffer.alloc(size, 'a')], { halfOpen: false })).statuses.join(','));
+      assert.deepEqual(statuses, Array(30).fill('401'), `${size} bytes`);
+    }
+    const head = `POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${64 * MiB}\r\n\r\n`;
+    const start = http_.connections.length;
+    const result = await exchange(http_.port, [head], { waitMs: 3000, stream: { chunk: Buffer.alloc(64 * 1024, 'a'), everyMs: 1 } });
+    assert.deepEqual(result.statuses, [401]);
+    const side = await http_.closed(start);
+    assert.ok(side.closedAt !== undefined && side.closedAt - side.openedAt <= 1300, 'closed within the second');
+    assert.ok(side.socket.bytesRead - Buffer.byteLength(head) <= MiB, `read ${side.socket.bytesRead - Buffer.byteLength(head)} body bytes`);
+  });
+
+  it('never hands a surface a request pipelined behind a refusal', async () => {
+    const before = seen.length;
+    const refused = 'POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}';
+    const behind = 'POST /graphql HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}';
+    const result = await exchange(http_.port, [refused + behind], { halfOpen: false, waitMs: 2000 });
+    assert.deepEqual(result.statuses, [401]);
+    assert.equal(seen.length, before, 'the surface never saw the second request');
+    const later = await exchange(http_.port, [refused, 100, behind], { waitMs: 2500 });
+    assert.deepEqual(later.statuses, [401]);
+    assert.equal(seen.length, before, 'nor one that arrived after the refusal');
+  });
+
+  it('still answers pipelined requests in order when none is refused', async () => {
+    const one = 'GET /graphql?n=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n';
+    const two = `GET ${DISCOVERY} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n`;
+    const three = 'GET /graphql?n=3 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n';
+    const result = await exchange(http_.port, [one + two + three], { halfOpen: false });
+    assert.deepEqual(result.statuses, [200, 200, 200]);
+    assert.deepEqual(seen.slice(-2), ['/graphql?n=1', '/graphql?n=3']);
+  });
+
+  it('sends no 100 Continue for a request no surface serves', async () => {
+    for (const token of [undefined, 'valid']) {
+      const head = `POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\n${token ? `Authorization: Bearer ${token}\r\n` : ''}Content-Length: 500000\r\nExpect: 100-continue\r\n\r\n`;
+      const before = http_.connections.length;
+      const result = await exchange(http_.port, [head], { halfOpen: false, waitMs: 1500, onContinue: Buffer.alloc(500_000, 'a') });
+      assert.deepEqual(result.statuses, [token ? 404 : 401]);
+      assert.equal((await http_.closed(before)).socket.bytesRead, Buffer.byteLength(head));
+    }
   });
 
   it('answers a generic 500 when a surface throws, and logs the cause', async () => {
@@ -189,11 +301,12 @@ describe('the router', () => {
 });
 
 describe('the router with no discovery document', () => {
-  it('answers 404 at the discovery path when MCP is switched off', async () => {
-    const http_ = await listen(http.createServer(createRouter({ mounts: [], discovery: null, logger: memoryLogger() })));
+  it('treats the discovery path like any other when MCP is switched off: 401 without a token, 404 with one', async () => {
+    const route = createRouter({ mounts: [], discovery: null, authenticate: standInAuthenticate().authenticate, logger: memoryLogger() });
+    const http_ = await listen(serverFor(route));
     try {
-      const result = await rawRequest(http_.port, `GET ${DISCOVERY} HTTP/1.1\r\nHost: x\r\n\r\n`, { waitMs: 1000 });
-      assert.equal(result.status, 404);
+      assert.equal((await rawRequest(http_.port, `GET ${DISCOVERY} HTTP/1.1\r\nHost: x\r\n\r\n`, { waitMs: 1000 })).status, 401);
+      assert.equal((await rawRequest(http_.port, `GET ${DISCOVERY} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer valid\r\n\r\n`, { waitMs: 1000 })).status, 404);
     } finally {
       await http_.close();
     }
