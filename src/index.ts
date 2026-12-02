@@ -12,7 +12,7 @@ export {
 } from './settings.ts';
 export { MCP_PATH } from './login-discovery.ts';
 export { requestPath } from './router.ts';
-export { GRAPHQL_PATH, DISCARD_MAX_BYTES, DISCARD_MAX_MS } from 'graphql-surface';
+export { GRAPHQL_PATH } from 'graphql-surface';
 export { TENANT_HEADER, runModeOf } from 'jwt-tenant-auth';
 export type { RunMode, TrustedIssuer, ClaimsMapper, ClaimsMapping } from 'jwt-tenant-auth';
 // What a service author needs to write handlers, so a service depends on this package alone.

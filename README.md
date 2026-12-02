@@ -167,14 +167,12 @@ with a token.
 - A request Node's parser refuses (malformed, a header over 16 KiB, both
   `Content-Length` and `Transfer-Encoding`, a timeout): a bare 400, 431 or
   408 with no body, logged by its error code; the raw packet, which can hold
-  a token, is never logged. A connection that has already refused a request
-  is no longer parsed, so a parser complaint on it (the client closing
-  partway through a body) just drops it, with no log line.
+  a token, is never logged.
 - The token check throwing, for a request no surface serves: a masked 500,
   logged at error with the cause. A token naming a trusted issuer and a key
   that can't be fetched (jwt-tenant-auth's `IssuerKeysUnavailableError`) is
-  logged at warn instead, without a stack, at most once per issuer every
-  30 seconds, since anyone can forge one; this uses graphql-surface's
+  logged at warn instead, without a stack, at most once every 30 seconds,
+  since anyone can forge one; this uses graphql-surface's
   `logAuthenticateFailure`, so the router and the GraphQL surface share the
   one limit.
 - Request and response stream errors are logged rather than left to crash
@@ -204,20 +202,15 @@ with a token.
   the request as usual. The GraphQL surface sends `100 Continue` after its
   token check; the router never sends one. A refused request gets its
   answer and no `100 Continue`.
-- **After a refusal** (any answer with `Connection: close`) the host and the
-  surface send their FIN, discard what the client keeps sending for at most
-  1 s and 1 MiB, then close, so a client that sends its whole body at once
-  still gets the answer. Node's HTTP parser is taken off the connection when
-  the refusal is decided, so what follows is thrown away as raw bytes and
-  never framed as requests or chunks. A request pipelined behind a refused
-  one is never routed, and pipelined requests are routed one at a time, in
-  order; at most 8 may wait behind one not yet answered (one whose token
-  check is still running, say), and one more drops the connection at once.
-  The details, and what one connection can still make Node parse, are in
+- **After a refusal** (any answer with `Connection: close`) the connection
+  is destroyed as soon as the answer is flushed, by the host and the surface
+  alike; nothing more is read. A client still uploading may see a reset
+  instead of the answer. A request pipelined behind a refused one is never
+  routed, and pipelined requests are routed one at a time, in order; at most
+  8 may wait behind one not yet answered (one whose token check is still
+  running, say), and one more drops the connection at once. Details in
   [graphql-surface's README](../graphql-surface/README.md) ("The connection
   after a refusal", "Pipelining").
-- `createRouter` throws at once on a Node that lacks what that relies on
-  (graphql-surface's `assertConnectionInternals`).
 - Closing the server ends the database pool.
 
 ## Tests

@@ -15,6 +15,8 @@ import { memoryLogger } from '../support/memory-logger.ts';
 
 const DISCOVERY = '/.well-known/oauth-protected-resource/mcp';
 const MiB = 1024 * 1024;
+/** The longest a refused connection may stay open, from when it opened: scheduling slack only. */
+const CLOSE_MS = 300;
 /** How long the token check takes for `Bearer slow`. */
 const SLOW_CHECK_MS = 1500;
 
@@ -246,22 +248,20 @@ describe('the router', () => {
     assert.equal(http_.sockets[before]?.bytesRead, Buffer.byteLength(head));
   });
 
-  it('gets its 401 to a token-less client that sends a large body at once, reading at most 1 MiB for at most a second', async () => {
-    for (const size of [2000, 8 * MiB]) {
-      const head = `POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${size}\r\n\r\n`;
-      const statuses: string[] = [];
-      for (let i = 0; i < 30; i++) statuses.push((await exchange(http_.port, [head, Buffer.alloc(size, 'a')], { halfOpen: false })).statuses.join(','));
-      assert.deepEqual(statuses, Array(30).fill('401'), `${size} bytes`);
-    }
+  it('gets its 401 to a token-less client that sends a small body at once, and closes at once on one that keeps sending', async () => {
+    const small = `POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2000\r\n\r\n`;
+    const statuses: string[] = [];
+    for (let i = 0; i < 30; i++) statuses.push((await exchange(http_.port, [small, Buffer.alloc(2000, 'a')], { halfOpen: false })).statuses.join(','));
+    assert.deepEqual(statuses, Array(30).fill('401'));
     const head = `POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${64 * MiB}\r\n\r\n`;
     const start = http_.connections.length;
-    const result = await exchange(http_.port, [head], { waitMs: 3000, stream: { chunk: Buffer.alloc(64 * 1024, 'a'), everyMs: 1 } });
-    assert.deepEqual(result.statuses, [401]);
+    const result = await exchange(http_.port, [head], { waitMs: 2000, stream: { chunk: Buffer.alloc(64 * 1024, 'a'), everyMs: 1 } });
+    // A client still sending may see a reset instead of the answer.
+    assert.ok(result.statuses.every((s) => s === 401), result.statuses.join(','));
     const side = await http_.closed(start);
-    assert.ok(side.closedAt !== undefined && side.closedAt - side.openedAt <= 1300, 'closed within the second');
-    assert.ok(side.socket.bytesRead - Buffer.byteLength(head) <= MiB, `read ${side.socket.bytesRead - Buffer.byteLength(head)} body bytes`);
+    assert.ok(side.closedAt !== undefined && side.closedAt - side.openedAt <= CLOSE_MS, 'closed at once');
+    assert.ok(side.socket.bytesRead - Buffer.byteLength(head) <= 2 * 64 * 1024, `read ${side.socket.bytesRead - Buffer.byteLength(head)} body bytes`);
   });
-
   it('never hands a surface a request pipelined behind a refusal', async () => {
     const before = seen.length;
     const refused = 'POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}';
@@ -274,7 +274,7 @@ describe('the router', () => {
     assert.equal(seen.length, before, 'nor one that arrived after the refusal');
   });
 
-  it('parses none of the requests a token-less client pipelines after its refusal, and stays within the second', async () => {
+  it('parses none of the requests a token-less client pipelines after its refusal, and closes at once', async () => {
     const refused = 'POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n';
     const pipelined = Buffer.from('GET /nothing HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(2000));
     const start = http_.connections.length;
@@ -285,8 +285,8 @@ describe('the router', () => {
     histogram.disable();
     assert.deepEqual(result.statuses, [401]);
     assert.equal(side.requests, 1, `the server framed ${side.requests - 1} requests after the refusal`);
-    assert.ok(side.closedAt !== undefined && side.closedAt - side.openedAt <= 1300, 'closed within the second');
-    assert.ok(side.socket.bytesRead - refused.length <= MiB, `read ${side.socket.bytesRead - refused.length} bytes after the refusal`);
+    assert.ok(side.closedAt !== undefined && side.closedAt - side.openedAt <= CLOSE_MS, 'closed at once');
+    assert.ok(side.socket.bytesRead - refused.length <= 64 * 1024, `read ${side.socket.bytesRead - refused.length} bytes after the refusal`);
     assert.ok(histogram.max / 1e6 < 200, `the event loop stalled for ${Math.round(histogram.max / 1e6)} ms`);
   });
 

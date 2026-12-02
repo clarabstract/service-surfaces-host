@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { MASKED_MESSAGE, type Logger } from 'graphql-command-runner';
-import { assertConnectionInternals, closeConnectionAfterAnswer, logAuthenticateFailure, takeRequestInTurn } from 'graphql-surface';
+import { closeConnectionAfterAnswer, logAuthenticateFailure, takeRequestInTurn } from 'graphql-surface';
 import type { AuthenticateResult, RequestHeaders } from 'jwt-tenant-auth';
 import type { LoginDiscovery } from './login-discovery.ts';
 
@@ -51,13 +51,9 @@ function headersOf(req: IncomingMessage): RequestHeaders {
   };
 }
 
-/**
- * Writes a short JSON answer that closes the connection, with the bounded
- * discard, so it reaches a client still sending a body and nothing more is
- * taken from the connection.
- */
+/** Writes a short JSON answer, then destroys the connection once it is written: nothing more is read from it. */
 function answerAndClose(req: IncomingMessage, res: ServerResponse, status: number, body: string | null, headers: Record<string, string> = {}): void {
-  closeConnectionAfterAnswer(req);
+  closeConnectionAfterAnswer(req, res);
   if (res.headersSent || res.writableEnded) {
     res.destroy();
     return;
@@ -110,8 +106,8 @@ async function refuseOrNotFound(
   try {
     result = await authenticate(headersOf(req));
   } catch (error) {
-    // At warn and at most once per issuer per 30 s for a token whose issuer keys can't be fetched (anyone can forge one).
-    logAuthenticateFailure(logger, error, headersOf(req).get('authorization'), { method: req.method, path: requestPath(req.url) });
+    // At warn and at most once per 30 s for a token whose issuer keys can't be fetched (anyone can forge one).
+    logAuthenticateFailure(logger, error, { method: req.method, path: requestPath(req.url) });
     answerAndClose(req, res, 500, INTERNAL_BODY);
     return;
   }
@@ -138,8 +134,6 @@ async function refuseOrNotFound(
  * after a refusal.
  */
 export function createRouter(options: { mounts: readonly Mount[]; discovery: LoginDiscovery | null; authenticate: Authenticate; logger: Logger }) {
-  // Fails loudly on a Node that lacks what the bounded discard relies on.
-  assertConnectionInternals();
   const { discovery, authenticate, logger } = options;
   const mounts = new Map<string, Mount>(options.mounts.map((mount) => [mount.path, mount]));
 

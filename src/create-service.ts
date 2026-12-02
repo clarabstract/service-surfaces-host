@@ -1,9 +1,8 @@
 import http from 'node:http';
-import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import postgres from 'postgres';
 import { createCommandRunner, loadTypeDefs, type Logger } from 'graphql-command-runner';
-import { connectionIsClosing, createGraphqlSurface } from 'graphql-surface';
+import { createGraphqlSurface } from 'graphql-surface';
 import { createTokenCheck } from 'jwt-tenant-auth';
 import { loginDiscovery } from './login-discovery.ts';
 import { createRouter, type Mount } from './router.ts';
@@ -67,13 +66,6 @@ function connect(database: DatabaseSettings): postgres.Sql {
  * raw packet: it can hold a token.
  */
 function answerClientError(error: Error & { code?: string }, socket: Duplex, logger: Logger): void {
-  // A connection that has refused a request is no longer parsed, so the
-  // parser's complaint when the client closes mid-request means nothing,
-  // and must not let a token-less caller write log lines.
-  if (connectionIsClosing(socket as Socket)) {
-    socket.destroy();
-    return;
-  }
   if (error.code !== 'ECONNRESET') logger.warn('refused a malformed request', { code: error.code, message: error.message });
   const inFlight = (socket as { _httpMessage?: unknown })._httpMessage;
   if (error.code === 'ECONNRESET' || !socket.writable || inFlight) {

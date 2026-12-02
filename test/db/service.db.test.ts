@@ -359,8 +359,8 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.equal((await rows('Pipelined behind a refusal')).length, 0);
   });
 
-  it('gets its 401 to a token-less client that sends its whole body at once', async () => {
-    const size = 4 * 1024 * 1024;
+  it('gets its 401 to a token-less client that sends a small body at once', async () => {
+    const size = 2000;
     const statuses: string[] = [];
     for (let i = 0; i < 20; i++) {
       const result = await exchange(http_.port, [requestHead({ 'Content-Length': String(size) }), Buffer.alloc(size, 'a')], { halfOpen: false });
