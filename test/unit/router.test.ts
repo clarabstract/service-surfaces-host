@@ -20,15 +20,13 @@ const CLOSE_MS = 300;
 /** How long the token check takes for `Bearer slow`. */
 const SLOW_CHECK_MS = 1500;
 
-/** A surface that records each target it is handed and answers 200. */
-function recordingMount(path: string, seen: string[]): Mount {
-  return {
-    path,
-    handle(req, res) {
-      seen.push(req.url ?? '');
-      res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '7' }).end('mounted');
-    },
+/** A surface that records each target it is handed and answers 200, mounted at a path, or by prefix. */
+function recordingMount(path: string, seen: string[], prefix = false): Mount {
+  const handle = (req: http.IncomingMessage, res: http.ServerResponse) => {
+    seen.push(req.url ?? '');
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '7' }).end('mounted');
   };
+  return prefix ? { pathPrefix: path, handle } : { path, handle };
 }
 
 /** `valid` is a caller; `no-tenant` is refused as not allowed; `throws` is a fault of the token check. */
@@ -70,7 +68,7 @@ describe("the router's table of mounts", () => {
       authenticate: standInAuthenticate().authenticate,
       logger: memoryLogger(),
     });
-  const mount = (path: string, prefix = false): Mount => ({ ...recordingMount(path, []), prefix });
+  const mount = (path: string, prefix = false): Mount => recordingMount(path, [], prefix);
 
   it('refuses mounts that would claim the same path, a prefix not ending in /, and one over the discovery document', () => {
     assert.throws(route([mount('/graphql'), mount('/graphql')]), /\/graphql and \/graphql overlap/);
@@ -110,7 +108,7 @@ describe('the router', () => {
         throw new Error('secret detail after headers');
       },
     };
-    const prefixed: Mount = { ...recordingMount('/svc.v1.Svc/', seen), prefix: true };
+    const prefixed = recordingMount('/svc.v1.Svc/', seen, true);
     const route = createRouter({ mounts: [recordingMount('/graphql', seen), prefixed, throwsSync, rejects, rejectsAfterHeaders], discovery, authenticate: auth.authenticate, logger });
     http_ = await listen(serverFor(route));
   });

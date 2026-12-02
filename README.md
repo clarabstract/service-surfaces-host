@@ -117,8 +117,10 @@ Connect and REST get every path under their prefix, known or not, because
 each checks the token before it looks the method or route up: a caller
 without a token gets the same 401 for `/api/addItem` and `/api/nothing`, so
 it can't learn which operations exist. Each surface's own README says what
-it answers. The router refuses to start (`TypeError`) if two mounts would
-claim the same path.
+it answers. Each surface gives the router its own mount, a `path` or a
+`pathPrefix` with its `handle`, and the router sends it nothing else: GraphQL,
+MCP and JSON-RPC don't check the path themselves. The router refuses to start
+(`TypeError`) if two mounts would claim the same path.
 
 Switching MCP off also stops the login discovery document being served.
 

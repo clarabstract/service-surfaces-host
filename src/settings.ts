@@ -2,13 +2,12 @@ import type postgres from 'postgres';
 import type { Handler, Logger } from 'graphql-command-runner';
 import { runModeOf, type RunMode, type TokenCheckSettings } from 'jwt-tenant-auth';
 import type { ConnectSurfaceOptions } from 'connect-surface';
+import { readMaxRequestBodySize } from 'node-http-refusal';
 import { MCP_PATH } from './login-discovery.ts';
 
 /** The five surfaces a service serves by default. */
 export const SURFACE_NAMES = ['graphql', 'connect', 'mcp', 'rest', 'jsonrpc'] as const;
 export type SurfaceName = (typeof SURFACE_NAMES)[number];
-
-export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 
 /** How long a request may take to arrive in full, by default. */
 export const DEFAULT_REQUEST_TIMEOUT_SECONDS = 30;
@@ -167,10 +166,7 @@ export function readSettings(settings: ServiceSettings): { read: ReadSettings; p
     }
   }
 
-  const maxRequestBodySize = settings.maxRequestBodySize ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
-  if (!Number.isSafeInteger(maxRequestBodySize) || maxRequestBodySize < 1) {
-    problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
-  }
+  const maxRequestBodySize = readMaxRequestBodySize(settings.maxRequestBodySize, problems);
   const requestTimeoutSeconds = settings.requestTimeoutSeconds ?? DEFAULT_REQUEST_TIMEOUT_SECONDS;
   if (typeof requestTimeoutSeconds !== 'number' || !Number.isFinite(requestTimeoutSeconds) || requestTimeoutSeconds <= 0 || requestTimeoutSeconds > 3600) {
     problems.push('requestTimeoutSeconds must be a positive number of seconds, at most 3600 (one hour)');

@@ -1,7 +1,6 @@
 export { createService, ServiceSettingsError } from './create-service.ts';
 export {
   SURFACE_NAMES,
-  DEFAULT_MAX_REQUEST_BODY_SIZE,
   DEFAULT_REQUEST_TIMEOUT_SECONDS,
   type SurfaceName,
   type ServiceSettings,
@@ -11,7 +10,7 @@ export {
   type DatabaseSettings,
 } from './settings.ts';
 export { MCP_PATH } from './login-discovery.ts';
-export { requestPath } from 'node-http-refusal';
+export { requestPath, DEFAULT_MAX_REQUEST_BODY_SIZE } from 'node-http-refusal';
 export { GRAPHQL_PATH } from 'graphql-surface';
 export { PATH_PREFIX as REST_PATH_PREFIX, OPENAPI_PATH } from 'rest-surface';
 export { JSON_RPC_PATH } from 'jsonrpc-surface';

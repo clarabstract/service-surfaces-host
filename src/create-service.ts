@@ -7,7 +7,7 @@ import { createGraphqlSurface } from 'graphql-surface';
 import { createJsonRpcSurface } from 'jsonrpc-surface';
 import { createTokenCheck } from 'jwt-tenant-auth';
 import { createMcpSurface } from 'mcp-tools-surface';
-import { createRestSurface, PATH_PREFIX as REST_PATH_PREFIX } from 'rest-surface';
+import { createRestSurface } from 'rest-surface';
 import { loginDiscovery } from './login-discovery.ts';
 import { createRouter, type Mount } from './router.ts';
 import { readSettings, type DatabaseSettings, type ServiceSettings } from './settings.ts';
@@ -132,8 +132,7 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
     }
     if (read.surfacesOn.has('connect')) {
       // readSettings has refused a missing descriptor already.
-      const surface = createConnectSurface({ runner, authenticate, service: settings.connect!.service!, maxRequestBodySize, logger });
-      mounts.push({ path: surface.pathPrefix, prefix: true, handle: surface.handle });
+      mounts.push(createConnectSurface({ runner, authenticate, service: settings.connect!.service!, maxRequestBodySize, logger }));
     }
     if (discovery) {
       mounts.push(
@@ -141,15 +140,13 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
       );
     }
     if (read.surfacesOn.has('rest')) {
-      // The whole prefix, not each route: the REST surface checks the token
-      // before it looks a route up, so an unknown /api/ path is refused
-      // exactly like a known one.
-      const surface = createRestSurface({ runner, authenticate, serviceName: read.serviceName, maxRequestBodySize, logger });
-      mounts.push({ path: REST_PATH_PREFIX, prefix: true, handle: surface.handle });
+      // By its prefix, /api/: the REST surface checks the token before it
+      // looks a route up, so an unknown /api/ path is refused exactly like a
+      // known one.
+      mounts.push(createRestSurface({ runner, authenticate, serviceName: read.serviceName, maxRequestBodySize, logger }));
     }
     if (read.surfacesOn.has('jsonrpc')) {
-      const surface = createJsonRpcSurface({ runner, authenticate, maxRequestBodySize, logger });
-      for (const path of surface.paths) mounts.push({ path, handle: surface.handle });
+      mounts.push(createJsonRpcSurface({ runner, authenticate, maxRequestBodySize, logger }));
     }
     route = createRouter({ mounts, discovery, authenticate, logger });
   } catch (error) {
