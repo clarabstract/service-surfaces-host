@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import type http from 'node:http';
+import net from 'node:net';
 import type { Sql } from 'postgres';
 import { startLocalIssuer, type LocalIssuer } from 'jwt-tenant-auth/local-issuer';
 import {
@@ -18,6 +19,7 @@ import {
   type Handler,
   type ServiceSettings,
 } from '../../src/index.ts';
+import { SERVER_OPTIONS } from '../../src/create-service.ts';
 import { SCHEMA_FILES, SERVICE_NAME, handlers, itemTableSql } from '../fixtures/media-wishlist/service.ts';
 import { createTestDatabase, PACKAGE_ROOT, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { byId, chunk, exchange, listen, post, rawRequest, requestHead, type Listening } from '../support/http.ts';
@@ -492,6 +494,26 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.ok(logger.entries.some((e) => e.message === 'refused a malformed request'));
   });
 
+  it('writes no log line when a refused client closes its side partway through its body', async () => {
+    const before = logger.entries.length;
+    const statuses = await new Promise<string>((resolve) => {
+      const socket = net.connect({ port: http_.port, host: '127.0.0.1', allowHalfOpen: true });
+      let raw = '';
+      socket.on('error', () => {});
+      socket.on('data', (data) => {
+        raw += data.toString('latin1');
+        // The 401 is in: send part of the body the head announced, then close this side.
+        if (raw.includes('\r\n\r\n') && socket.writable) socket.end('{"half":');
+      });
+      socket.on('close', () => resolve(raw.split('\r\n')[0] ?? ''));
+      socket.on('connect', () => socket.write(requestHead({ 'Content-Length': '1000' })));
+      setTimeout(() => socket.destroy(), 3000);
+    });
+    assert.match(statuses, /^HTTP\/1\.1 401 /);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(logger.entries.slice(before), []);
+  });
+
   it('keeps 100 concurrent callers in 100 households apart', async () => {
     const households = Array.from({ length: 100 }, () => newWireId());
     const callerTokens = await Promise.all(households.map((h) => token({ tenants: { [h]: ['CHAT'] } })));
@@ -507,6 +529,18 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
 
   it('gives up on a request after 30 seconds', () => {
     assert.equal(server.requestTimeout, 30_000);
+  });
+
+  it('sets the server limits Node leaves open or lets a flag change', () => {
+    assert.equal(server.headersTimeout, 10_000);
+    assert.equal(server.keepAliveTimeout, 5_000);
+    assert.equal((server as http.Server & { maxHeaderSize?: number }).maxHeaderSize, 16 * 1024);
+    assert.equal(server.maxRequestsPerSocket, 0, 'unlimited: a connection without a valid token ends at its first refusal');
+    assert.equal(server.maxConnections, undefined);
+    assert.deepEqual(
+      { requestTimeout: SERVER_OPTIONS.requestTimeout, connectionsCheckingInterval: SERVER_OPTIONS.connectionsCheckingInterval, insecureHTTPParser: SERVER_OPTIONS.insecureHTTPParser },
+      { requestTimeout: 30_000, connectionsCheckingInterval: 1_000, insecureHTTPParser: false },
+    );
   });
 });
 
@@ -678,15 +712,22 @@ describe('unexpected failures over HTTP', () => {
     assert.equal((entry?.details?.['error'] as Record<string, unknown>)?.['constraint_name'], 'item_title_key');
   });
 
-  it("masks a failure of the token check itself (an issuer's keys can't be fetched) as a 500, and logs it", async () => {
+  it("masks a failure of the token check itself (an issuer's keys can't be fetched) as a 500, and logs it once, at warn, without a stack", async () => {
     const chat = await tokens(deadIssuer)({ tenants: { [newWireId()]: ['CHAT'] } });
     await deadIssuer.close();
-    const { status, headers, body } = await post(http_.url, chat, byId('items-v1'));
-    assert.equal(status, 500);
-    assert.equal(headers.get('connection'), 'close');
-    assert.deepEqual(body, { errors: [{ message: 'Unexpected error.', extensions: { code: 'INTERNAL_SERVER_ERROR' } }] });
-    assert.doesNotMatch(JSON.stringify(body), /127\.0\.0\.1|jwks|fetch/i);
-    assert.ok(logger.entries.some((e) => e.message === 'authenticate failed'));
+    const before = logger.entries.length;
+    for (let i = 0; i < 3; i++) {
+      const { status, headers, body } = await post(http_.url, chat, byId('items-v1'));
+      assert.equal(status, 500);
+      assert.equal(headers.get('connection'), 'close');
+      assert.deepEqual(body, { errors: [{ message: 'Unexpected error.', extensions: { code: 'INTERNAL_SERVER_ERROR' } }] });
+      assert.doesNotMatch(JSON.stringify(body), /127\.0\.0\.1|jwks|fetch/i);
+    }
+    const lines = logger.entries.slice(before);
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    assert.equal(lines[0]!.level, 'warn');
+    assert.equal((lines[0]!.details?.['error'] as { name?: string }).name, 'IssuerKeysUnavailableError');
+    assert.doesNotMatch(JSON.stringify(lines[0]!.details), /stack|\bat \S+ \(/);
   });
 });
 

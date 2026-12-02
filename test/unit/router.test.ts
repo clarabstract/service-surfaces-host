@@ -5,6 +5,8 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { MAX_WAITING_REQUESTS } from 'graphql-surface';
 import type { AuthenticateResult, RequestHeaders } from 'jwt-tenant-auth';
 import { createRouter, requestPath, type Mount } from '../../src/router.ts';
 import { loginDiscovery } from '../../src/login-discovery.ts';
@@ -13,6 +15,8 @@ import { memoryLogger } from '../support/memory-logger.ts';
 
 const DISCOVERY = '/.well-known/oauth-protected-resource/mcp';
 const MiB = 1024 * 1024;
+/** How long the token check takes for `Bearer slow`. */
+const SLOW_CHECK_MS = 1500;
 
 /** A surface that records each target it is handed and answers 200. */
 function recordingMount(path: string, seen: string[]): Mount {
@@ -34,6 +38,16 @@ function standInAuthenticate() {
     if (authorization === 'Bearer valid') return { ok: true, caller: { userId: 'u', tenantId: 't', roles: [], scopes: [] } };
     if (authorization === 'Bearer no-tenant') return { ok: false, outcome: 'notAllowed', message: 'The token lists no tenant.' };
     if (authorization === 'Bearer throws') throw new Error('issuer keys unavailable: https://issuer.example/jwks.json');
+    if (authorization === 'Bearer keys-unavailable') {
+      // Shaped like jwt-tenant-auth's IssuerKeysUnavailableError, which is told by its name.
+      const error = new Error('The key a token names is not among the keys fetched from https://issuer.example/jwks.json less than 30 s ago', { cause: new Error('no applicable key') });
+      error.name = 'IssuerKeysUnavailableError';
+      throw error;
+    }
+    if (authorization === 'Bearer slow') {
+      await new Promise((resolve) => setTimeout(resolve, SLOW_CHECK_MS));
+      return { ok: false, outcome: 'unauthenticated', message: 'A valid bearer token is required.' };
+    }
     return { ok: false, outcome: 'unauthenticated', message: 'A valid bearer token is required.' };
   };
   return { authenticate, seen };
@@ -258,6 +272,48 @@ describe('the router', () => {
     const later = await exchange(http_.port, [refused, 100, behind], { waitMs: 2500 });
     assert.deepEqual(later.statuses, [401]);
     assert.equal(seen.length, before, 'nor one that arrived after the refusal');
+  });
+
+  it('parses none of the requests a token-less client pipelines after its refusal, and stays within the second', async () => {
+    const refused = 'POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n';
+    const pipelined = Buffer.from('GET /nothing HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(2000));
+    const start = http_.connections.length;
+    const histogram = monitorEventLoopDelay({ resolution: 10 });
+    histogram.enable();
+    const result = await exchange(http_.port, [refused, 100], { waitMs: 2500, stream: { chunk: pipelined, everyMs: 1 } });
+    const side = await http_.closed(start, 2000);
+    histogram.disable();
+    assert.deepEqual(result.statuses, [401]);
+    assert.equal(side.requests, 1, `the server framed ${side.requests - 1} requests after the refusal`);
+    assert.ok(side.closedAt !== undefined && side.closedAt - side.openedAt <= 1300, 'closed within the second');
+    assert.ok(side.socket.bytesRead - refused.length <= MiB, `read ${side.socket.bytesRead - refused.length} bytes after the refusal`);
+    assert.ok(histogram.max / 1e6 < 200, `the event loop stalled for ${Math.round(histogram.max / 1e6)} ms`);
+  });
+
+  it(`drops a connection at once when more than ${MAX_WAITING_REQUESTS} requests wait behind a token check still running`, async () => {
+    const first = 'POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer slow\r\nContent-Length: 0\r\n\r\n';
+    const behind = 'GET /graphql HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n';
+    const before = seen.length;
+    const start = http_.connections.length;
+    const result = await exchange(http_.port, [first + behind.repeat(MAX_WAITING_REQUESTS + 1)], { halfOpen: false, waitMs: SLOW_CHECK_MS + 1000 });
+    assert.deepEqual(result.statuses, []);
+    const side = await http_.closed(start);
+    assert.ok(side.closedAt !== undefined && side.closedAt - side.openedAt < SLOW_CHECK_MS / 2, 'dropped at once');
+    assert.equal(seen.length, before, 'no surface saw any of them');
+    await new Promise((resolve) => setTimeout(resolve, SLOW_CHECK_MS));
+  });
+
+  it('logs a token whose issuer keys are unavailable once, at warn without a stack, and answers each a masked 500', async () => {
+    const before = logger.entries.length;
+    for (let i = 0; i < 5; i++) {
+      const result = await get('/nothing', 'GET', { token: 'keys-unavailable' });
+      assert.equal(result.status, 500);
+      assert.deepEqual(JSON.parse(result.text), { message: 'Unexpected error.' });
+    }
+    const lines = logger.entries.slice(before);
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    assert.equal(lines[0]!.level, 'warn');
+    assert.doesNotMatch(JSON.stringify(lines[0]!.details), /stack|\bat \S+ \(/);
   });
 
   it('still answers pipelined requests in order when none is refused', async () => {

@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { MASKED_MESSAGE, type Logger } from 'graphql-command-runner';
-import { closeConnectionAfterAnswer, takeRequestInTurn } from 'graphql-surface';
+import { assertConnectionInternals, closeConnectionAfterAnswer, logAuthenticateFailure, takeRequestInTurn } from 'graphql-surface';
 import type { AuthenticateResult, RequestHeaders } from 'jwt-tenant-auth';
 import type { LoginDiscovery } from './login-discovery.ts';
 
@@ -110,7 +110,8 @@ async function refuseOrNotFound(
   try {
     result = await authenticate(headersOf(req));
   } catch (error) {
-    logger.error('authenticate failed', { method: req.method, path: requestPath(req.url), error: errorDetails(error) });
+    // At warn and at most once per issuer per 30 s for a token whose issuer keys can't be fetched (anyone can forge one).
+    logAuthenticateFailure(logger, error, headersOf(req).get('authorization'), { method: req.method, path: requestPath(req.url) });
     answerAndClose(req, res, 500, INTERNAL_BODY);
     return;
   }
@@ -137,6 +138,8 @@ async function refuseOrNotFound(
  * after a refusal.
  */
 export function createRouter(options: { mounts: readonly Mount[]; discovery: LoginDiscovery | null; authenticate: Authenticate; logger: Logger }) {
+  // Fails loudly on a Node that lacks what the bounded discard relies on.
+  assertConnectionInternals();
   const { discovery, authenticate, logger } = options;
   const mounts = new Map<string, Mount>(options.mounts.map((mount) => [mount.path, mount]));
 

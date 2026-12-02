@@ -1,14 +1,43 @@
 import http from 'node:http';
+import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import postgres from 'postgres';
 import { createCommandRunner, loadTypeDefs, type Logger } from 'graphql-command-runner';
-import { createGraphqlSurface } from 'graphql-surface';
+import { connectionIsClosing, createGraphqlSurface } from 'graphql-surface';
 import { createTokenCheck } from 'jwt-tenant-auth';
 import { loginDiscovery } from './login-discovery.ts';
 import { createRouter, type Mount } from './router.ts';
 import { BUILT_SURFACES, readSettings, type DatabaseSettings, type ServiceSettings } from './settings.ts';
 
+/** A request whose body hasn't fully arrived by then is dropped (Node's default is 300 s). */
 export const REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * The Node server's options. Node's defaults leave some of these open, or
+ * let a process-wide flag change them; each is set here so the service
+ * doesn't depend on either.
+ */
+export const SERVER_OPTIONS = {
+  requestTimeout: REQUEST_TIMEOUT_MS,
+  // Node's default is the smaller of 60 s and requestTimeout. Every header a
+  // caller sends fits in one packet; a connection that trickles them in only
+  // holds a socket open, before any token is checked.
+  headersTimeout: 10_000,
+  // How often Node looks for connections past those two timeouts. Its default
+  // of 30 s lets a request outlive requestTimeout by up to 30 s more.
+  connectionsCheckingInterval: 1_000,
+  // Node's default, stated: an idle kept-alive connection is closed after 5 s.
+  keepAliveTimeout: 5_000,
+  // Node's default, stated, so --max-http-header-size can't raise it: 16 KiB
+  // of request line and headers, then 431.
+  maxHeaderSize: 16 * 1024,
+  // Node's default, stated, so --insecure-http-parser can't turn on lenient parsing.
+  insecureHTTPParser: false,
+  // maxRequestsPerSocket stays unlimited: a connection without a valid token
+  // ends at its first refusal, so only callers with one keep a connection
+  // going. server.maxConnections stays unset; that cap belongs in front of
+  // the service.
+} as const satisfies http.ServerOptions;
 
 const consoleLogger: Logger = {
   error: (message, details) => console.error(message, details ?? ''),
@@ -38,6 +67,13 @@ function connect(database: DatabaseSettings): postgres.Sql {
  * raw packet: it can hold a token.
  */
 function answerClientError(error: Error & { code?: string }, socket: Duplex, logger: Logger): void {
+  // A connection that has refused a request is no longer parsed, so the
+  // parser's complaint when the client closes mid-request means nothing,
+  // and must not let a token-less caller write log lines.
+  if (connectionIsClosing(socket as Socket)) {
+    socket.destroy();
+    return;
+  }
   if (error.code !== 'ECONNRESET') logger.warn('refused a malformed request', { code: error.code, message: error.message });
   const inFlight = (socket as { _httpMessage?: unknown })._httpMessage;
   if (error.code === 'ECONNRESET' || !socket.writable || inFlight) {
@@ -111,7 +147,7 @@ export async function createService(settings: ServiceSettings): Promise<http.Ser
     : null;
   const route = createRouter({ mounts, discovery, authenticate: tokenCheck.authenticate, logger });
 
-  const server = http.createServer({ requestTimeout: REQUEST_TIMEOUT_MS }, route);
+  const server = http.createServer({ ...SERVER_OPTIONS }, route);
   // With a listener here Node no longer answers `100 Continue` by itself. The
   // request is routed like any other, and only a surface that has checked
   // the token tells the caller to go on.

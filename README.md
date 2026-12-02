@@ -166,14 +166,37 @@ with a token.
 - A request Node's parser refuses (malformed, a header over 16 KiB, both
   `Content-Length` and `Transfer-Encoding`, a timeout): a bare 400, 431 or
   408 with no body, logged by its error code; the raw packet, which can hold
-  a token, is never logged.
+  a token, is never logged. A connection that has already refused a request
+  is no longer parsed, so a parser complaint on it (the client closing
+  partway through a body) just drops it, with no log line.
+- The token check throwing, for a request no surface serves: a masked 500,
+  logged at error with the cause. A token naming a trusted issuer and a key
+  that can't be fetched (jwt-tenant-auth's `IssuerKeysUnavailableError`) is
+  logged at warn instead, without a stack, at most once per issuer every
+  30 seconds, since anyone can forge one; this uses graphql-surface's
+  `logAuthenticateFailure`, so the router and the GraphQL surface share the
+  one limit.
 - Request and response stream errors are logged rather than left to crash
   the process.
 
 ## The server
 
-- `requestTimeout` is 30 s (Node's default is 300 s), so a caller with a
-  valid token can't hold a body open for minutes.
+- **Limits** (`SERVER_OPTIONS` in `src/create-service.ts`), set where Node's
+  defaults leave things open or let a process-wide flag change them:
+
+  | Option | Value | Node's default | Why |
+  | --- | --- | --- | --- |
+  | `requestTimeout` | 30 s | 300 s | a caller with a valid token can't hold a body open for minutes |
+  | `headersTimeout` | 10 s | the smaller of 60 s and `requestTimeout` | headers come before any token check; a connection that trickles them only holds a socket |
+  | `connectionsCheckingInterval` | 1 s | 30 s | how often Node looks for connections past those timeouts; at 30 s a request could outlive `requestTimeout` by up to 30 s |
+  | `keepAliveTimeout` | 5 s | 5 s | stated, not changed |
+  | `maxHeaderSize` | 16 KiB | 16 KiB, or `--max-http-header-size` | stated, so the flag can't raise it |
+  | `insecureHTTPParser` | false | false, or `--insecure-http-parser` | stated, so the flag can't turn on lenient parsing |
+
+  Left as Node has them: `maxRequestsPerSocket` (unlimited: a connection
+  without a valid token ends at its first refusal, so only callers with one
+  keep a connection going) and `server.maxConnections` (unset: a cap on
+  connections belongs in front of the service).
 - **`Expect: 100-continue`:** Node answers `100 Continue` before any
   handler runs unless the server listens for `checkContinue`, which invites
   a caller without a token to send its body. The host listens and routes
@@ -182,10 +205,18 @@ with a token.
   answer and no `100 Continue`.
 - **After a refusal** (any answer with `Connection: close`) the host and the
   surface send their FIN, discard what the client keeps sending for at most
-  1 s and 1 MiB without parsing it, then close, so a client that sends its
-  whole body at once still gets the answer. A request pipelined behind a
-  refused one is never routed, and pipelined requests are routed one at a
-  time, in order.
+  1 s and 1 MiB, then close, so a client that sends its whole body at once
+  still gets the answer. Node's HTTP parser is taken off the connection when
+  the refusal is decided, so what follows is thrown away as raw bytes and
+  never framed as requests or chunks. A request pipelined behind a refused
+  one is never routed, and pipelined requests are routed one at a time, in
+  order; at most 8 may wait behind one not yet answered (one whose token
+  check is still running, say), and one more drops the connection at once.
+  The details, and what one connection can still make Node parse, are in
+  [graphql-surface's README](../graphql-surface/README.md) ("The connection
+  after a refusal", "Pipelining").
+- `createRouter` throws at once on a Node that lacks what that relies on
+  (graphql-surface's `assertConnectionInternals`).
 - Closing the server ends the database pool.
 
 ## Tests
