@@ -1,4 +1,4 @@
-format: https://github.com/clarabstract/spec-service/blob/v0.2/references/entity-spec-format.md
+format: https://github.com/clarabstract/spec-component/blob/v0.2/references/entity-spec-format.md
 entity: item
 description: >
   A movie, show season or game someone wants, saved on the one
