@@ -87,20 +87,22 @@ The pool checks the server's certificate against the authorities bundled with
 Node and no others. The direct connection is opened by the command runner,
 which takes a URL and so uses Node's defaults. So in production, with a
 direct host that isn't a loopback address, the service refuses to start while
-`NODE_EXTRA_CA_CERTS`, `--use-system-ca` or the like adds authorities, or
+`NODE_EXTRA_CA_CERTS`, `--use-system-ca`, `--use-openssl-ca` or the like changes
+the authorities it trusts, or
 `NODE_TLS_REJECT_UNAUTHORIZED=0` turns the check off.
 
 For the same reason the driver still reads some variables for the direct
 connection, though not for the pool: `PGPASSWORD` or a password file when the
 URL has no password, `PGTARGETSESSIONATTRS`, `PGSSLNEGOTIATION` and its tuning
 ones. Leave them unset. The pool prepares no named statements, so that any
-pooler can sit in front of the database, and connects only to a server that
-takes writes.
+pooler can sit in front of the database, and connects only to a primary
+server, never a standby.
 
 **The database.** The login has to own no tables, and may not be allowed to
 create temporary tables (`REVOKE TEMPORARY ON DATABASE ... FROM PUBLIC`).
 Create the runner's table with the re-exported `IDEMPOTENCY_KEY_TABLE_SQL` and
-grant the login SELECT, INSERT and UPDATE on it.
+grant the login SELECT, INSERT and UPDATE on it. Give the login a
+`statement_timeout` as well (see the runner's README).
 
 ## What is served
 
@@ -130,6 +132,7 @@ and test mode it listens on 127.0.0.1.
 | Headers later than 10 s | 408 | the connection is closed, for its first call only |
 | Request not whole in `requestTimeoutSeconds` | 408 | the call is reset |
 | Call open 60 s past that | | the call is reset |
+| Answer not taken 5 s after a token was refused | | the call is reset |
 | Malformed | 400 | Node ends the connection |
 | Nothing asked for after an answer | closed after 5 s | closed after 30 s with no call open |
 | At once on one connection | one runs, 8 wait, a ninth closes it | 100 calls, one more is refused as retryable |
@@ -188,12 +191,9 @@ numbers. A service that doesn't want this switches Connect off.
   port over TCP.
 - A database operation isn't cancelled when its call is cut off. It may still
   commit, and its connection lives until the statement ends.
-
 - Over HTTP/2 only a connection's first header block has to arrive in 10
   seconds. Node doesn't say when a later one starts, so one can dangle while
-  the connection stays open, and holds up to 64 KiB.
-- A client that never takes the body of its refusal over HTTP/2 holds that
-  call until it is reset, 60 seconds past the request timeout.
+  another call keeps the connection open, and holds up to 64 KiB.
 
 ## Not verified
 

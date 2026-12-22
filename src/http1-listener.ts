@@ -89,7 +89,9 @@ export function createHttp1Listener(route: Route, options: { readonly requestTim
     if (currentResponse(socket)) return void socket.destroy();
     const res = new http.ServerResponse(req);
     res.assignSocket(socket as Socket);
-    // Node's parser has let go of this connection, so none of its timeouts covers it: it ends with the answer.
+    // Node's parser has let go of this connection, so none of its timeouts covers it: it ends with the answer,
+    // or once nothing has moved on it for as long as a request may take.
+    (socket as Socket).setTimeout(requestTimeoutMs, () => socket.destroy());
     res.shouldKeepAlive = false;
     res.once('finish', () => (socket as Socket).destroySoon());
     onRequest(req, res as ServerResponse);

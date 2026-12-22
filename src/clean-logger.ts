@@ -36,26 +36,28 @@ export function cleanedText(text: string): string {
     .replace(BEARER_VALUE, '$1 [token]');
 }
 
-function cleanedFields(fields: object, depth: number): Record<string, unknown> {
+/** `within` holds the objects a value is inside of: one that comes round again isn't written out again. */
+function cleanedFields(fields: object, depth: number, within: ReadonlySet<object>): Record<string, unknown> {
   const before = 'Bearer ';
   return Object.fromEntries(
     Object.entries(fields).map(([name, value]: [string, unknown]) => [
       cleanedText(name),
-      typeof value === 'string' && ENDS_IN_BEARER.test(name) ? cleanedText(before + value).slice(before.length) : cleaned(value, depth),
+      typeof value === 'string' && ENDS_IN_BEARER.test(name) ? cleanedText(before + value).slice(before.length) : cleaned(value, depth, within),
     ]),
   );
 }
 
-function cleaned(value: unknown, depth: number): unknown {
+function cleaned(value: unknown, depth: number, outside: ReadonlySet<object>): unknown {
   if (typeof value === 'string') return cleanedText(value);
   if (typeof value === 'function' || typeof value === 'symbol') return typeof value;
   if (value === null || typeof value !== 'object') return value;
   if (value instanceof Error) return cleanedError(value, 0);
-  if (depth >= MAX_DEPTH) return typeof value;
-  if (Array.isArray(value)) return value.map((item) => cleaned(item, depth + 1));
+  if (depth >= MAX_DEPTH || outside.has(value)) return typeof value;
+  const within = new Set(outside).add(value);
+  if (Array.isArray(value)) return value.map((item) => cleaned(item, depth + 1, within));
   const prototype: unknown = Object.getPrototypeOf(value);
   if (prototype !== null && prototype !== Object.prototype) return typeof value;
-  return cleanedFields(value, depth + 1);
+  return cleanedFields(value, depth + 1, within);
 }
 
 /** An error by its name, message, stack and causes: any other property of it can hold anything. */
@@ -76,9 +78,11 @@ function cleanedError(error: Error, depth: number): Record<string, unknown> {
 
 /** On one line and to the full depth: the console alone would show a failure's stack as `[Array]`. */
 const shown = (details: unknown) => inspect(details, { depth: null, breakLength: Infinity, compact: true, maxArrayLength: null });
+/** The console takes what follows a `%` in its first argument as a format, so that is never the message. */
+const written = (message: string, details: unknown) => ['%s', message.replace(/[\r\n]+/g, ' ') + (details === undefined ? '' : ` ${shown(details)}`)];
 const consoleLogger: FailureLogger = {
-  error: (message, details) => (details === undefined ? console.error(message) : console.error(message, shown(details))),
-  warn: (message, details) => (details === undefined ? console.warn(message) : console.warn(message, shown(details))),
+  error: (message, details) => console.error(...written(message, details)),
+  warn: (message, details) => console.warn(...written(message, details)),
 };
 
 /** The service's logger, with every line cleaned first and whatever goes wrong in it ignored. */
@@ -88,7 +92,7 @@ export function cleanLogger(logger: FailureLogger = consoleLogger): FailureLogge
       const text = cleanedText(String(message));
       let fields: Record<string, unknown> | undefined;
       try {
-        fields = details === undefined || details === null ? undefined : (cleaned(details, 0) as Record<string, unknown>);
+        fields = details === undefined || details === null ? undefined : (cleaned(details, 0, new Set()) as Record<string, unknown>);
       } catch {
         fields = { details: 'unreadable' };
       }

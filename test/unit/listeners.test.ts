@@ -9,7 +9,8 @@ import { createHttp1Listener } from '../../src/http1-listener.ts';
 import { createHttp2Listener, headerListSize } from '../../src/http2-listener.ts';
 import { listen, type Listener } from '../../src/listener.ts';
 import { exchange } from '../support/http.ts';
-import { http2Call, http2Session, rawSession, text, until } from '../support/http2.ts';
+import { http2Call, http2Session, openStreams, rawSession, text, until } from '../support/http2.ts';
+import { answeredWithoutToken } from '../../src/tokenless-calls.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
 
 const { NGHTTP2_CANCEL, NGHTTP2_ENHANCE_YOUR_CALM, NGHTTP2_NO_ERROR } = http2.constants;
@@ -23,6 +24,7 @@ const route = (req: IncomingMessage, res: ServerResponse) => {
   seen.push({ method: req.method!, url: req.url!, authorization: req.headers.authorization });
   req.on('error', () => {});
   if (req.url === '/never') return;
+  if (req.url === '/tokenless') setImmediate(answeredWithoutToken);
   res.end(`${req.method} ${req.url}`);
 };
 const logged = (logger: ReturnType<typeof memoryLogger>) => logger.entries.map((entry) => [entry.level, entry.details]);
@@ -71,6 +73,12 @@ describe('the HTTP/1.1 port', { concurrency: true }, () => {
     listener.server.emit('error', Object.assign(new Error('accept'), { code: 'EMFILE' }));
     assert.deepEqual(logged(logger), [['warn', { code: 'EMFILE' }]]);
     assert.deepEqual((await exchange(port, ['GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'], { waitMs: 1000, halfOpen: false })).statuses, [200]);
+  });
+
+  it('closes a CONNECT that is never answered', async () => {
+    const { port } = await opening(500);
+    const never = await exchange(port, ['CONNECT /never HTTP/1.1\r\nHost: x\r\n\r\n'], { waitMs: 2000, halfOpen: false });
+    assert.deepEqual([never.statuses, never.closedMs !== null && never.closedMs >= 400], [[], true]);
   });
 
   it('closes a kept-open connection after 5 seconds with no request', async () => {
@@ -147,6 +155,15 @@ describe('the HTTP/2 port', { concurrency: true }, () => {
     client.destroy();
   });
 
+  it('closes an idle connection though a header block was begun on it and never finished', async () => {
+    const { port } = await opening({ idleSessionMs: 300 });
+    const raw = await rawSession(port);
+    raw.open(1, 'GET', '/', {}, true);
+    assert.ok(await until(() => raw.body(1).length > 0));
+    raw.dangle(3);
+    assert.ok(await until(() => raw.closed, 2500));
+  });
+
   it('keeps a connection with a call open, and resets that call once the grace has passed', async () => {
     const { port, logger } = await opening({ requestTimeoutMs: 300, callGraceMs: 700, idleSessionMs: 200 });
     const client = http2Session(port);
@@ -166,6 +183,23 @@ describe('the HTTP/2 port', { concurrency: true }, () => {
     assert.equal(text(await http2Call(client, 'GET', '/next')), 'GET /next');
     assert.deepEqual(logged(logger), [['warn', { code: 'request_timeout' }]]);
     client.destroy();
+  });
+
+  it('resets a call without a token whose client does not take the answer, and leaves one with a token be', async () => {
+    const { port, listener, logger } = await opening({ tokenlessAnswerMs: 300 });
+    const open = openStreams(listener.server as http2.Http2Server);
+    const raw = await rawSession(port, { window: 0 });
+    const startedAt = performance.now();
+    raw.open(1, 'GET', '/tokenless', {}, true);
+    raw.open(3, 'POST', '/tokenless');
+    raw.open(5, 'GET', '/', {}, true);
+    assert.ok(await until(() => raw.resets.size === 2 && open.size === 1));
+    assert.ok(performance.now() - startedAt >= 250);
+    assert.deepEqual([...raw.resets], [[1, NGHTTP2_CANCEL], [3, NGHTTP2_CANCEL]]);
+    await pause(300);
+    assert.deepEqual([...open.values()], ['5 /']);
+    assert.deepEqual([raw.closed, logged(logger)], [false, []]);
+    raw.close();
   });
 
   it('routes CONNECT and any expectation, and makes two Authorization headers no token', async () => {

@@ -16,6 +16,7 @@ import { loginDiscovery } from './login-discovery.ts';
 import { handleEscapedErrors } from './process-errors.ts';
 import { createRouter, type Mount } from './router.ts';
 import { readSettings } from './settings.ts';
+import { noticingTokenless } from './tokenless-calls.ts';
 import type { HostedService, RunningService, ServiceSettings } from './types.ts';
 
 /** How long calls in flight have to finish once the service is closing. */
@@ -109,7 +110,8 @@ export async function startService(service: HostedService, settings: ServiceSett
   problems.check();
 
   const logger = cleanLogger(read.logger);
-  const { tokenCheck, mode, requestTimeoutMs, maxRequestBodyBytes: maxRequestBodySize } = read;
+  const tokenCheck = noticingTokenless(read.tokenCheck);
+  const { mode, requestTimeoutMs, maxRequestBodyBytes: maxRequestBodySize } = read;
   const definition = runnerDefinition(service);
   const sql = postgres(poolOptions(read.database, String(definition.name)));
   let closing: Promise<void> | undefined;
@@ -129,7 +131,7 @@ export async function startService(service: HostedService, settings: ServiceSett
     const discovery = surfaces.includes('mcp')
       ? loginDiscovery({ publicOrigin: read.publicOrigin, trustedIssuers: tokenCheck.trustedIssuers, scopes: runner.service.scopes })
       : null;
-    const authenticate = tokenCheck.authenticate.bind(tokenCheck);
+    const { authenticate } = tokenCheck;
     const shared = { runner, maxRequestBodySize, logger };
     const mounts = surfaces.map((surface): Mount => {
       switch (surface) {

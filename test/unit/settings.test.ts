@@ -3,6 +3,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import tls from 'node:tls';
+import { execFile } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import postgres from 'postgres';
 import { ServiceConfigurationError, describeDeployment, settingsFromEnvironment, startService, type HostedServiceDefinition } from '../../src/index.ts';
 import { poolOptions, readDatabaseUrl, urlOf } from '../../src/database-url.ts';
@@ -193,6 +198,11 @@ describe('a database URL', () => {
     }
   });
 
+  it('gives each pool connection its own lifetime', () => {
+    const { max_lifetime: lifetime } = poolOptions(read(LOOPBACK), 'x') as unknown as { max_lifetime: () => number };
+    assert.notEqual(lifetime(), lifetime());
+  });
+
   it('leaves the pool nothing to take from a PG variable', () => {
     const options = poolOptions(read(LOOPBACK), 'media-wishlist') as unknown as Record<string, unknown>;
     const parsed = () => {
@@ -221,6 +231,29 @@ describe('a database URL', () => {
       assert.deepEqual(namesOf({ mode: 'test' }), []);
     } finally {
       tls.setDefaultCACertificates([...tls.rootCertificates]);
+    }
+  });
+
+  it("tells every way of changing Node's authorities", async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'authorities-'));
+    const file = join(directory, 'other.pem');
+    writeFileSync(file, OTHER_AUTHORITY);
+    const code = `import(${JSON.stringify(new URL('../../src/database-url.ts', import.meta.url).href)}).then((m) => console.log(m.trustsBundledAuthoritiesOnly()))`;
+    const { NODE_USE_SYSTEM_CA: _s, NODE_EXTRA_CA_CERTS: _e, NODE_OPTIONS: _o, ...env } = process.env;
+    const says = async (flags: string[], variables: Record<string, string> = {}) =>
+      (await promisify(execFile)(process.execPath, [...flags, '-e', code], { env: { ...env, ...variables } })).stdout.trim();
+    try {
+      const given = await Promise.all([
+        says([]),
+        says(['--use-bundled-ca']),
+        says([], { NODE_EXTRA_CA_CERTS: file }),
+        says(['--use-openssl-ca']),
+        says(['--use-openssl-ca'], { SSL_CERT_FILE: file }),
+        says([], { NODE_OPTIONS: '--use-openssl-ca' }),
+      ]);
+      assert.deepEqual(given, ['true', 'true', 'false', 'false', 'false', 'false']);
+    } finally {
+      rmSync(directory, { recursive: true });
     }
   });
 

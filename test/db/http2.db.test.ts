@@ -316,6 +316,23 @@ describe('one service on an HTTP/1.1 listener and an HTTP/2 listener', () => {
     assert.equal(await count('Tokenless%'), 0);
   });
 
+  it('ends a call without a token within 5 seconds on every surface though its client takes nothing of the answer, and not one with a token', async (t) => {
+    const raw = await rawSession(portOf(service.http2!), { window: 0 });
+    t.after(() => raw.close());
+    const paths = [...TARGET_NAMES.map((target) => TARGETS[target]), { path: '/nothing', headers: {} }, { path: '/.well-known/oauth-protected-resource/mcp', headers: {} }];
+    const startedAt = performance.now();
+    paths.forEach(({ path, headers }, i) => raw.open(2 * i + 1, path.startsWith('/.well') ? 'GET' : 'POST', path, headers));
+    const withToken = 2 * paths.length + 1;
+    raw.open(withToken, 'GET', '/api/openapi.json', { authorization: `Bearer ${chat}` }, true);
+    assert.ok(await until(() => raw.resets.size === paths.length, 6500), JSON.stringify([...raw.resets]));
+    assert.ok(performance.now() - startedAt >= 4900);
+    paths.forEach(({ path }, i) => assert.equal(raw.resets.get(2 * i + 1), NGHTTP2_CANCEL, path));
+    await pause(1000);
+    assert.deepEqual([raw.resets.has(withToken), raw.closed], [false, false]);
+    raw.close();
+    await noStreamLeftOpen('takes nothing');
+  });
+
   it("leaves another caller's call on the same session alone while one is refused", async () => {
     const title = 'In flight over HTTP/2';
     const body = JSON.stringify({ title, kind: 'MOVIE' });

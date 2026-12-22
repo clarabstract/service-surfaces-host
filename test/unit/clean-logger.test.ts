@@ -2,6 +2,7 @@
 // callerOrRefusal uses, and what a bad logger can do: nothing.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { format } from 'node:util';
 import { callerOrRefusal } from 'jwt-tenant-auth';
 import { cleanLogger, cleanedText } from '../../src/clean-logger.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
@@ -59,10 +60,21 @@ describe('the cleaned logger', () => {
 
   it('writes to the console on one line, a failure\'s stack included, when there is no logger', (t) => {
     const written = t.mock.method(console, 'error', () => {});
-    cleanLogger().error('failed', { errors: [{ type: 'Error', stack: ['file:///a.js:1:1', 'file:///b.js:2:2'] }] });
-    const line = written.mock.calls[0]!.arguments.join(' ');
+    cleanLogger().error('100%s\nfailed', { errors: [{ type: 'Error', stack: ['file:///a.js:1:1', 'file:///b.js:2:2'] }] });
+    const line = format(...written.mock.calls[0]!.arguments);
+    assert.match(line, /^100%s failed \{/);
     assert.match(line, /a\.js:1:1.*b\.js:2:2/);
     assert.doesNotMatch(line, /\n/);
+  });
+
+  it('writes an object that holds itself once, however many ways it does', () => {
+    const logger = memoryLogger();
+    const loop: Record<string, unknown> = { of: 'x' };
+    for (let i = 0; i < 20; i++) loop[`again${i}`] = loop;
+    cleanLogger(logger).warn('loop', { loop, twice: [loop] });
+    const [entry] = logger.entries;
+    assert.ok(JSON.stringify(entry!.details).length < 2000);
+    assert.equal((entry!.details as { loop: { of: string } }).loop.of, 'x');
   });
 
   it('is unmoved by a logger that throws or rejects', async () => {

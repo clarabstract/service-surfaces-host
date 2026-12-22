@@ -183,6 +183,8 @@ export interface RawSession {
   open(streamId: number, method: string, path: string, headers?: Record<string, string> | [string, string][], end?: boolean): void;
   /** Opens a stream with a CONNECT, which has no path. */
   connect(streamId: number, authority: string): void;
+  /** Begins a header block and never finishes it. */
+  dangle(streamId: number): void;
   reset(streamId: number): void;
   ping(): void;
   /** Writes `total` bytes of DATA on a stream in 16 KiB frames, as fast as the socket takes them, whatever the server says. Resolves to the bytes written before the connection closed. */
@@ -193,7 +195,7 @@ export interface RawSession {
 }
 
 /** Connects, sends the preface and an empty SETTINGS, acks the server's (unless told not to), and records every frame the server sends. */
-export function rawSession(port: number, options: { acknowledge?: boolean } = {}): Promise<RawSession> {
+export function rawSession(port: number, options: { acknowledge?: boolean; window?: number } = {}): Promise<RawSession> {
   return new Promise((resolve, reject) => {
     const socket = net.connect(port, '127.0.0.1');
     // A header block larger than one frame goes on in CONTINUATION frames.
@@ -215,6 +217,7 @@ export function rawSession(port: number, options: { acknowledge?: boolean } = {}
         send(streamId, fields as [string, string][], end);
       },
       connect: (streamId, authority) => send(streamId, [[':method', 'CONNECT'], [':authority', authority]], false),
+      dangle: (streamId) => void socket.write(frame(FRAME.HEADERS, 0, streamId)),
       reset(streamId) {
         socket.write(frame(FRAME.RST_STREAM, 0, streamId, Buffer.from([0, 0, 0, 8])));
       },
@@ -263,7 +266,13 @@ export function rawSession(port: number, options: { acknowledge?: boolean } = {}
     socket.on('close', () => (session.closed = true));
     socket.once('error', reject);
     socket.once('connect', () => {
-      socket.write(Buffer.concat([PREFACE, frame(FRAME.SETTINGS, 0, 0)]));
+      // `window` is how much of each answer's body the server may send: SETTINGS_INITIAL_WINDOW_SIZE.
+      const settings = Buffer.alloc(options.window === undefined ? 0 : 6);
+      if (options.window !== undefined) {
+        settings.writeUInt16BE(4, 0);
+        settings.writeUInt32BE(options.window, 2);
+      }
+      socket.write(Buffer.concat([PREFACE, frame(FRAME.SETTINGS, 0, 0, settings)]));
       resolve(session);
     });
   });

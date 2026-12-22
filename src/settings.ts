@@ -99,7 +99,7 @@ export function readSettings(given: ServiceSettings, problems: Problems): ReadSe
     } else if (!trustsBundledAuthoritiesOnly()) {
       problems.add(
         'directDatabaseUrl',
-        "can't be held to Node's bundled certificate authorities while Node is told to trust others, as by NODE_EXTRA_CA_CERTS, NODE_USE_SYSTEM_CA or --use-system-ca",
+        "can't be held to Node's bundled certificate authorities while Node is told to trust others, as by NODE_EXTRA_CA_CERTS, NODE_USE_SYSTEM_CA, --use-system-ca or --use-openssl-ca",
       );
     }
   }

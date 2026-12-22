@@ -6,6 +6,7 @@ import { callerOrRefusal, type FailureLogger, type TokenCheck } from 'jwt-tenant
 import { answerAndClose, hasBody, headersOf, requestPath, takeRequestInTurn } from 'node-http-refusal';
 import { fixedCode, requestFailure } from './failure-record.ts';
 import type { LoginDiscovery } from './login-discovery.ts';
+import { answeredWithoutToken } from './tokenless-calls.ts';
 
 /** A request listener, for both `request` and `checkContinue`, of either protocol's server. */
 export type Route = (req: IncomingMessage, res: ServerResponse) => void;
@@ -101,6 +102,7 @@ export function createRouter(options: {
   }
 
   function serveDiscovery(req: IncomingMessage, res: ServerResponse, { body }: LoginDiscovery): void {
+    answeredWithoutToken();
     // The host never reads a body: it closes rather than drain one. An HTTP/2 request can carry one that no header
     // states, and there closing ends only a stream that is still open.
     if (hasBody(req) || req.httpVersionMajor === 2) return answerAndClose(req, res, 200, JSON_TYPE, body);

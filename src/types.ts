@@ -98,6 +98,10 @@ export interface ServiceSettings {
    * often says less, such as `sslmode=require`. It is then refused,
    * so a setup has to change that part.
    *
+   * In production, the service doesn't start against a remote
+   * database if Node trusts any authority beyond its bundled list,
+   * however that was added.
+   *
    * The host parses each of the two URLs once and gives the driver
    * the parsed settings, never the text. In every mode a URL is
    * refused if `sslmode` appears other than exactly once, if it names
@@ -348,9 +352,9 @@ export interface RequestFailureRecord {
  *
  * **Limits before a surface sees the request:**
  *
- * - A request's line and headers take at most 16 KiB together, and
- *   have to arrive within 10 seconds, or `requestTimeoutSeconds` if
- *   that is less.
+ * - A request's line and headers take at most 16 KiB together. On
+ *   HTTP/1.1 they have to arrive within 10 seconds, or
+ *   `requestTimeoutSeconds` if that is less.
  * - A request that hasn't arrived in full in `requestTimeoutSeconds`
  *   is ended at most 2 seconds later, whatever surface it is for.
  * - On HTTP/1.1, one over a limit, or not well-formed, is answered
@@ -363,15 +367,25 @@ export interface RequestFailureRecord {
  *   itself and resets a call over 16 KiB, before any token check,
  *   whether or not the client has acknowledged the server's settings.
  *   Until then Node may hold up to 64 KiB of one header block. A
- *   connection that hasn't delivered a complete header block within
- *   10 seconds of opening is closed.
+ *   connection has the same 10 seconds from opening to deliver its
+ *   first complete header block, and is closed otherwise. A later
+ *   one that starts with no call open has what is left of the 30
+ *   seconds below. One that starts while another call on the
+ *   connection is open has no deadline of its own, but its size and
+ *   the connection's calls and memory are bounded.
+ * - On HTTP/2, a call without a valid token ends as soon as its answer
+ *   is written, without waiting for the rest of the request. When the
+ *   client doesn't take the answer, the call is reset 5 seconds after
+ *   the token was refused. The login discovery document is held to
+ *   the same.
  * - On HTTP/2, one over a limit has its call reset, and the
  *   connection's other calls go on. One connection has at most 100
  *   calls open, and one more is refused in a way that says it can be
  *   retried. A call still open 60 seconds after
  *   `requestTimeoutSeconds` have passed since it began is reset,
  *   whatever it is waiting for; its operation may still commit. A
- *   connection closes after 30 seconds with no call open. One whose
+ *   connection closes after 30 seconds with no call open, or a second
+ *   later if a header block was begun on it and not finished. One whose
  *   client resets more than 1000 calls in a burst, or then more than
  *   33 a second, is closed.
  *

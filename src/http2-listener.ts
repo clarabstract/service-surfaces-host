@@ -4,6 +4,7 @@ import { fixedCode } from './failure-record.ts';
 import { HEADERS_TIMEOUT_MS, MAX_HEADER_BYTES } from './http1-listener.ts';
 import type { Listener } from './listener.ts';
 import type { Route } from './router.ts';
+import { handleCall } from './tokenless-calls.ts';
 
 /**
  * The Node HTTP/2 server's options. Node leaves the first two open. The rest
@@ -33,6 +34,9 @@ export const IDLE_SESSION_MS = 30_000;
 /** How long after the request timeout a call may still be open, whatever it is waiting for. */
 export const CALL_GRACE_MS = 60_000;
 
+/** How long a call without a valid token may go on once it is being answered: its client may not be reading. */
+export const TOKENLESS_ANSWER_MS = 5000;
+
 /** A header list's size as HTTP/2 counts it: each name and value, decoded, and 32 bytes for each pair (RFC 9113, 6.5.2). */
 export function headerListSize(rawHeaders: readonly string[]): number {
   let size = (rawHeaders.length / 2) * 32;
@@ -52,13 +56,14 @@ export function createHttp2Listener(
   options: {
     readonly requestTimeoutMs: number;
     readonly logger: FailureLogger;
-    /** The three below are for tests: the constants above when left out. */
+    /** The four below are for tests: the constants above when left out. */
     readonly headersTimeoutMs?: number;
     readonly idleSessionMs?: number;
     readonly callGraceMs?: number;
+    readonly tokenlessAnswerMs?: number;
   },
 ): Listener {
-  const { requestTimeoutMs, logger, idleSessionMs = IDLE_SESSION_MS, callGraceMs = CALL_GRACE_MS } = options;
+  const { requestTimeoutMs, logger, idleSessionMs = IDLE_SESSION_MS, callGraceMs = CALL_GRACE_MS, tokenlessAnswerMs = TOKENLESS_ANSWER_MS } = options;
   const headersTimeoutMs = Math.min(options.headersTimeoutMs ?? HEADERS_TIMEOUT_MS, requestTimeoutMs);
   const server = http2.createServer(HTTP2_SERVER_OPTIONS);
   /** Every open session, with its open streams and the timer that runs while it has none. */
@@ -69,6 +74,19 @@ export function createHttp2Listener(
   const reset = (stream: http2.ServerHttp2Stream, code: number) => {
     stream.close(code);
     stream.resume();
+  };
+  /**
+   * Gives the answer to a call without a valid token its few seconds. Normally
+   * the call ends as soon as the answer is written, but a client that takes
+   * nothing can keep it from ever being written.
+   */
+  const limitAnswer = (stream: http2.ServerHttp2Stream) => {
+    const timer = setTimeout(() => {
+      if (stream.closed) stream.destroy();
+      else reset(stream, http2.constants.NGHTTP2_CANCEL);
+    }, tokenlessAnswerMs);
+    if (stream.destroyed) clearTimeout(timer);
+    else stream.once('close', () => clearTimeout(timer));
   };
   const refused = (code: string) => logger.warn('ended an HTTP/2 call that was over a limit', { code });
 
@@ -98,7 +116,6 @@ export function createHttp2Listener(
         if (stream.destroyed) return;
         if (stream.closed) return void stream.destroy();
         if (!overdue()) return;
-        // A refused caller's headers have gone out, so it can't bring this line about.
         if (!stream.headersSent) refused(code);
         reset(stream, http2.constants.NGHTTP2_CANCEL);
       }, ms);
@@ -112,8 +129,12 @@ export function createHttp2Listener(
       open.streams.delete(stream);
       if (open.streams.size > 0 || !sessions.has(session!)) return;
       clearTimeout(open.timer);
-      // Closing says goodbye first, and with no call open ends the session at once.
-      open.timer = setTimeout(() => session!.close(), idleSessionMs);
+      // Closing says goodbye first, and with no call open ends the session at once. But it waits for a header block that
+      // was begun and never finished, which Node tells nobody about; so a second later the session is ended regardless.
+      open.timer = setTimeout(() => {
+        session!.close();
+        open.timer = setTimeout(() => session!.destroy(), 1000);
+      }, idleSessionMs);
     });
   });
 
@@ -126,7 +147,11 @@ export function createHttp2Listener(
     // Node keeps the first of two Authorization headers and drops the other. Joined, they are no token.
     const given = req.rawHeaders.filter((_, i) => i % 2 === 1 && req.rawHeaders[i - 1]!.toLowerCase() === 'authorization');
     if (given.length > 1) req.headers.authorization = given.join(', ');
-    route(req as unknown as Parameters<Route>[0], res as unknown as Parameters<Route>[1]);
+    const { stream } = res;
+    handleCall(
+      () => limitAnswer(stream),
+      () => route(req as unknown as Parameters<Route>[0], res as unknown as Parameters<Route>[1]),
+    );
   };
   server.on('request', onRequest);
   // As for HTTP/1.1: with listeners for these, Node answers none of them by itself.

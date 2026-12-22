@@ -128,10 +128,11 @@ export function poolOptions(address: DatabaseAddress, defaultName: string): post
     debug: false,
     min: 0,
     sslnegotiation: null,
-    // The service writes, and the driver has no value that means any server.
-    target_session_attrs: 'read-write',
+    // The driver has no value that means any server. A login that reads by default is still let in.
+    target_session_attrs: 'primary',
     idle_timeout: null,
-    max_lifetime: 60 * (30 + Math.random() * 30),
+    // Seconds, drawn for each connection so that they don't all end at once.
+    max_lifetime: () => 60 * (30 + Math.random() * 30),
     queue_timeout: 0,
     query_timeout: 0,
     cancel_timeout: 5,
@@ -152,13 +153,15 @@ export function poolOptions(address: DatabaseAddress, defaultName: string): post
 /**
  * Whether Node, left to its defaults, trusts the authorities bundled with it
  * and no others. `NODE_EXTRA_CA_CERTS` and `--use-system-ca`, among others,
- * add to them.
+ * add to them. With `--use-openssl-ca` it trusts OpenSSL's own store instead,
+ * and gives an empty list: hence the same authorities, not merely no others.
  */
 export function trustsBundledAuthoritiesOnly(): boolean {
   // The two lists can write the same certificate with different line breaks.
   const encoded = (text: string) => text.replace(/-----[A-Z ]+-----|\s/g, '');
   const bundled = new Set(tls.rootCertificates.map(encoded));
-  return tls.getCACertificates('default').every((text) => bundled.has(encoded(text)));
+  const trusted = new Set(tls.getCACertificates('default').map(encoded));
+  return trusted.size === bundled.size && [...trusted].every((text) => bundled.has(text));
 }
 
 /** The address as a URL written afresh, for the runner, which takes its direct connection as one. */
