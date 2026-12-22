@@ -1,0 +1,19 @@
+format: https://github.com/clarabstract/spec-component/blob/v0.3/references/entity-spec-format.md
+entity: book
+description: >
+  A book, for the host's tests of links.
+identity:
+  same-when: >
+    Two books are the same when they have the same {properties.title}.
+  referred-to-as: >
+    By its title: "Dune".
+properties:
+  title:
+    type: short-text
+    required: true
+  shelf:
+    type: entities.shelf
+    required: true
+  also-on:
+    type: list of entities.shelf
+    required: true

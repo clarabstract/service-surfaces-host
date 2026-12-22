@@ -182,6 +182,8 @@ export async function createTestDatabase(label: string): Promise<TestDatabase> {
   const admin = su('postgres');
   try {
     await admin.unsafe(`create database ${name} owner ${ROLES.owner}`);
+    // As a deployment setup does: the startup check refuses a login that may create temporary tables.
+    await admin.unsafe(`revoke temporary on database ${name} from public`);
   } finally {
     await admin.end();
   }
@@ -211,7 +213,7 @@ export async function createTestDatabase(label: string): Promise<TestDatabase> {
       }
     },
     url(role) {
-      return `postgres://${encodeURIComponent(role)}:${encodeURIComponent(role)}@127.0.0.1:${port}/${name}`;
+      return `postgres://${encodeURIComponent(role)}:${encodeURIComponent(role)}@127.0.0.1:${port}/${name}?sslmode=disable`;
     },
     async drop() {
       await Promise.all(pools.map((p) => p.end({ timeout: 2 }).catch(() => {})));

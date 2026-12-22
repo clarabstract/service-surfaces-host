@@ -22,7 +22,14 @@ export interface Listening {
   close(): Promise<void>;
 }
 
+/** Starts a server on a loopback port and watches it. */
 export async function listen(server: http.Server): Promise<Listening> {
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return observe(server);
+}
+
+/** Watches the connections of a server that is already listening. */
+export function observe(server: http.Server): Listening {
   const sockets: net.Socket[] = [];
   const connections: Connection[] = [];
   const bySocket = new WeakMap<net.Socket, Connection>();
@@ -42,7 +49,6 @@ export async function listen(server: http.Server): Promise<Listening> {
   // so only a server that already listens gets one.)
   server.prependListener('request', count);
   if (server.listenerCount('checkContinue') > 0) server.prependListener('checkContinue', count);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
   return {
     port,

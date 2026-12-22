@@ -26,7 +26,7 @@ function recordingMount(path: string, seen: string[], prefix = false): Mount {
     seen.push(req.url ?? '');
     res.writeHead(200, { 'content-type': 'text/plain', 'content-length': '7' }).end('mounted');
   };
-  return prefix ? { pathPrefix: path, handle } : { path, handle };
+  return prefix ? { surface: 'connect', pathPrefix: path, handle } : { surface: 'graphql', path, handle };
 }
 
 /** `valid` is a caller; `no-tenant` is refused as not allowed; `throws` is a fault of the token check. */
@@ -37,6 +37,8 @@ function standInAuthenticate() {
     seen.push(authorization);
     if (authorization === 'Bearer valid') return { ok: true, caller: { userId: 'u', tenantId: 't', roles: [], scopes: [] }, tenants: ['t'] };
     if (authorization === 'Bearer no-tenant') return { ok: false, outcome: 'notAllowed', message: 'The token lists no tenant.' };
+    if (authorization === 'Bearer no-choice') return { ok: false, outcome: 'tenantNotNamed', message: 'Name one with the Tenant-Id header.', tenants: ['t1', 't2'] };
+    if (authorization === 'Bearer wordy') return { ok: false, outcome: 'unauthenticated', message: 'x'.repeat(2000) };
     if (authorization === 'Bearer throws') throw new Error('issuer keys unavailable: https://issuer.example/jwks.json');
     if (authorization === 'Bearer keys-unavailable') {
       // Shaped like jwt-tenant-auth's IssuerKeysUnavailableError, which is told by its name.
@@ -64,8 +66,8 @@ describe("the router's table of mounts", () => {
   const route = (mounts: Mount[]) => () =>
     createRouter({
       mounts,
-      discovery: loginDiscovery({ publicOrigin: 'https://x.example', trustedIssuers: [], serviceName: 's' }),
-      authenticate: standInAuthenticate().authenticate,
+      discovery: loginDiscovery({ publicOrigin: 'https://x.example', trustedIssuers: [], scopes: { read: 's:read', write: 's:write' } }),
+      tokenCheck: standInAuthenticate(),
       logger: memoryLogger(),
     });
   const mount = (path: string, prefix = false): Mount => recordingMount(path, [], prefix);
@@ -85,22 +87,25 @@ describe('the router', () => {
   const seen: string[] = [];
   const logger = memoryLogger();
   const auth = standInAuthenticate();
-  const discovery = loginDiscovery({ publicOrigin: 'https://wishlist.example.test', trustedIssuers: ['https://issuer.example/'], serviceName: 'media-wishlist' });
+  const discovery = loginDiscovery({ publicOrigin: 'https://wishlist.example.test', trustedIssuers: ['https://issuer.example/'], scopes: { read: 'media-wishlist:read', write: 'media-wishlist:write' } });
 
   before(async () => {
     const throwsSync: Mount = {
+      surface: 'rest',
       path: '/throws',
       handle() {
         throw new Error('secret detail: SELECT * FROM item WHERE tenant_id = 42');
       },
     };
     const rejects: Mount = {
+      surface: 'jsonrpc',
       path: '/rejects',
       async handle() {
         throw new Error('secret detail: duplicate key value violates unique constraint "item_title_key"');
       },
     };
     const rejectsAfterHeaders: Mount = {
+      surface: 'mcp',
       path: '/rejects-late',
       async handle(_req, res) {
         res.writeHead(200, { 'content-type': 'text/plain' });
@@ -109,7 +114,7 @@ describe('the router', () => {
       },
     };
     const prefixed = recordingMount('/svc.v1.Svc/', seen, true);
-    const route = createRouter({ mounts: [recordingMount('/graphql', seen), prefixed, throwsSync, rejects, rejectsAfterHeaders], discovery, authenticate: auth.authenticate, logger });
+    const route = createRouter({ mounts: [recordingMount('/graphql', seen), prefixed, throwsSync, rejects, rejectsAfterHeaders], discovery, tokenCheck: auth, logger });
     http_ = await listen(serverFor(route));
   });
   after(async () => {
@@ -207,6 +212,7 @@ describe('the router', () => {
       const result = await get(target, 'GET', { close: false, token: 'valid' });
       assert.equal(result.reached, undefined, `${target} reached a surface`);
       assert.equal(result.status, 404, target);
+      assert.equal(result.text, '');
       assert.match(result.head, /\r\nconnection: close/i, target);
     }
   });
@@ -222,11 +228,17 @@ describe('the router', () => {
     const notAllowed = await get('/nothing', 'GET', { token: 'no-tenant' });
     assert.equal(notAllowed.status, 403);
     assert.deepEqual(JSON.parse(notAllowed.text), { message: 'The token lists no tenant.' });
+    const unnamed = await get('/nothing', 'GET', { token: 'no-choice' });
+    assert.equal(unnamed.status, 400);
+    assert.deepEqual(JSON.parse(unnamed.text), { message: 'Name one with the Tenant-Id header.' }, 'and the tenants are not listed');
+    const wordy = await get('/nothing', 'GET', { token: 'wordy' });
+    assert.equal(wordy.status, 401);
+    assert.deepEqual(JSON.parse(wordy.text), { message: 'A valid bearer token is required.' }, 'a body over 1 KiB is replaced');
     const failed = await get('/nothing', 'GET', { token: 'throws' });
     assert.equal(failed.status, 500);
     assert.deepEqual(JSON.parse(failed.text), { message: 'Unexpected error.' });
     assert.doesNotMatch(failed.raw, /issuer|jwks/);
-    assert.ok(logger.entries.some((e) => e.message === 'authenticate failed' && JSON.stringify(e.details).includes('issuer keys unavailable')));
+    assert.ok(logger.entries.some((e) => JSON.stringify(e.details).includes('issuer keys unavailable')));
   });
 
   it("never reaches a surface with a target Node's parser refuses", async () => {
@@ -249,12 +261,12 @@ describe('the router', () => {
     assert.equal(head.text, '');
   });
 
-  it('serves nothing else at the discovery path: other methods are 401 without a token, 405 with one', async () => {
+  it('serves nothing else at the discovery path: other methods are 401 without a token, 404 with one', async () => {
     for (const method of ['POST', 'PUT', 'DELETE', 'OPTIONS']) {
       assert.equal((await get(DISCOVERY, method)).status, 401, method);
       const result = await get(DISCOVERY, method, { token: 'valid' });
-      assert.equal(result.status, 405, method);
-      assert.match(result.head, /allow: GET, HEAD/i);
+      assert.equal(result.status, 404, method);
+      assert.equal(result.text, '');
       assert.match(result.head, /connection: close/i);
     }
   });
@@ -271,7 +283,7 @@ describe('the router', () => {
   it('gets its 401 to a token-less client that sends a small body at once, and closes at once on one that keeps sending', async () => {
     const small = `POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2000\r\n\r\n`;
     const statuses: string[] = [];
-    for (let i = 0; i < 30; i++) statuses.push((await exchange(http_.port, [small, Buffer.alloc(2000, 'a')], { halfOpen: false })).statuses.join(','));
+    for (let i = 0; i < 30; i++) statuses.push((await exchange(http_.port, [small + 'a'.repeat(2000)], { halfOpen: false })).statuses.join(','));
     assert.deepEqual(statuses, Array(30).fill('401'));
     const head = `POST /nothing HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${64 * MiB}\r\n\r\n`;
     const start = http_.connections.length;
@@ -363,9 +375,10 @@ describe('the router', () => {
       assert.deepEqual(JSON.parse(result.text), { message: 'Unexpected error.' });
       assert.doesNotMatch(result.raw, /secret|SELECT|item_title_key|stack|at /i);
     }
-    const logged = logger.entries.filter((e) => e.message === 'request failed outside an operation');
-    assert.ok(logged.some((e) => JSON.stringify(e.details).includes('SELECT * FROM item')));
-    assert.ok(logged.some((e) => JSON.stringify(e.details).includes('item_title_key')));
+    const logged = logger.entries.filter((e) => e.details && 'processError' in e.details);
+    assert.deepEqual(logged.map((e) => [e.level, e.details!['surface'], e.details!['processError']]), [['error', 'rest', false], ['error', 'jsonrpc', false]]);
+    assert.doesNotMatch(JSON.stringify(logged), /secret|SELECT|item_title_key/, 'by type and stack, never by message');
+    assert.match(JSON.stringify(logged), /router\.test\.ts:\d+/);
   });
 
   it('drops the connection when a surface fails after its headers went out', async () => {
@@ -378,7 +391,7 @@ describe('the router', () => {
 
 describe('the router with no discovery document', () => {
   it('treats the discovery path like any other when MCP is switched off: 401 without a token, 404 with one', async () => {
-    const route = createRouter({ mounts: [], discovery: null, authenticate: standInAuthenticate().authenticate, logger: memoryLogger() });
+    const route = createRouter({ mounts: [], discovery: null, tokenCheck: standInAuthenticate(), logger: memoryLogger() });
     const http_ = await listen(serverFor(route));
     try {
       assert.equal((await rawRequest(http_.port, `GET ${DISCOVERY} HTTP/1.1\r\nHost: x\r\n\r\n`, { waitMs: 1000 })).status, 401);

@@ -6,16 +6,19 @@ import path from 'node:path';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { TransactionSql } from 'postgres';
-import { declaredError, decodeId, encodeId, IDEMPOTENCY_KEY_TABLE_SQL, newId, type Handler } from '../../../src/index.ts';
+import { BadInputError, IDEMPOTENCY_KEY_TABLE_SQL, newId, type Handler, type HostedService } from '../../../src/index.ts';
+import { MediaWishlistService } from './gen/media_wishlist_pb.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 export const SERVICE_NAME = 'media-wishlist';
-export const SCHEMA_FILES = [path.join(here, 'schema.graphql'), path.join(here, 'framework.graphql')];
+const read = (...file: string[]) => readFileSync(path.join(here, ...file), 'utf8');
 
-/** The item table's SQL and the runner's idempotency key table, for the given service login. */
+/** The item table's SQL and the runner's idempotency key table, as a deployment setup would run them, for the given service login. */
 export function itemTableSql(serviceLogin: string): string {
-  return (readFileSync(path.join(here, 'item.sql'), 'utf8') + IDEMPOTENCY_KEY_TABLE_SQL).replaceAll(':service_login', serviceLogin);
+  return `${read('item.sql').replaceAll(':service_login', serviceLogin)}
+${IDEMPOTENCY_KEY_TABLE_SQL}
+GRANT SELECT, INSERT, UPDATE ON idempotency_key TO ${serviceLogin};`;
 }
 
 interface ItemRow {
@@ -30,7 +33,7 @@ const toItem = (row: ItemRow) => ({ id: row.id, title: row.title, kind: row.kind
 const DEFAULT_PAGE = 50;
 const MAX_PAGE = 100;
 
-const notFound = () => declaredError('NotFound', { message: 'No item has this ID.' });
+const notFound = () => ({ __typename: 'NotFound', message: 'No item has this ID.' });
 
 const addItem: Handler<{ title: string; kind: string }> = async ({ tx, args }) => {
   const [created] = await tx<ItemRow[]>`
@@ -41,22 +44,18 @@ const addItem: Handler<{ title: string; kind: string }> = async ({ tx, args }) =
   const [existing] = await tx<ItemRow[]>`select id, title, kind, status from item where title = ${args.title}`;
   return {
     item: null,
-    errors: [declaredError('TitleTaken', { message: 'An item with exactly this title is already on the list.', item: toItem(existing!) })],
+    errors: [{ __typename: 'TitleTaken', message: 'An item with exactly this title is already on the list.', item: toItem(existing!) }],
   };
 };
 
 /**
- * Pages in creation order (IDs are UUIDv7). The cursor is the wire-form ID of
- * the last item on the page before; one that isn't is an unexpected failure,
- * since a handler has no way to report bad input.
+ * Pages in creation order (IDs are UUIDv7). The cursor is the last item on the
+ * page before; one that isn't is bad input.
  */
 const items: Handler<{ statuses?: string[] | null; first?: number | null; after?: string | null }> = async ({ tx, args }) => {
   const limit = Math.min(Math.max(args.first ?? DEFAULT_PAGE, 0), MAX_PAGE);
-  let after: string | null = null;
-  if (args.after != null) {
-    after = decodeId(args.after) ?? null;
-    if (after === null) throw new Error('the cursor is not an item ID');
-  }
+  const after = args.after ?? null;
+  if (after !== null && !/^[0-9a-f-]{36}$/.test(after)) throw new BadInputError('after is not a cursor this operation gave.');
   const statuses = args.statuses?.map((s) => s.toLowerCase()) ?? null;
   const rows = await tx<ItemRow[]>`
     select id, title, kind, status from item
@@ -65,7 +64,7 @@ const items: Handler<{ statuses?: string[] | null; first?: number | null; after?
     order by id
     limit ${limit + 1}`;
   const page = rows.slice(0, limit);
-  const next = rows.length > limit && page.length ? encodeId(page.at(-1)!.id) : null;
+  const next = rows.length > limit && page.length ? page.at(-1)!.id : null;
   return { items: page.map(toItem), next };
 };
 
@@ -85,13 +84,13 @@ async function markItem(tx: TransactionSql, id: string, to: string, whenObtained
 }
 
 const markItemSearching: Handler<{ id: string }> = ({ tx, args }) =>
-  markItem(tx, args.id, 'searching', () => declaredError('SearchingAfterObtained', { message: 'The item is obtained, so it can’t be marked searching.' }));
+  markItem(tx, args.id, 'searching', () => ({ __typename: 'SearchingAfterObtained', message: 'The item is obtained, so it can’t be marked searching.' }));
 
 const markItemObtaining: Handler<{ id: string }> = ({ tx, args }) =>
-  markItem(tx, args.id, 'obtaining', () => declaredError('ObtainingAfterObtained', { message: 'The item is obtained, so it can’t be marked obtaining.' }));
+  markItem(tx, args.id, 'obtaining', () => ({ __typename: 'ObtainingAfterObtained', message: 'The item is obtained, so it can’t be marked obtaining.' }));
 
 const markItemObtained: Handler<{ id: string }> = ({ tx, args }) =>
-  markItem(tx, args.id, 'obtained', () => declaredError('AlreadyObtained', { message: 'The item is already obtained.' }));
+  markItem(tx, args.id, 'obtained', () => ({ __typename: 'AlreadyObtained', message: 'The item is already obtained.' }));
 
 export const handlers: Record<string, Handler> = {
   addItem,
@@ -102,9 +101,34 @@ export const handlers: Record<string, Handler> = {
   markItemObtained,
 };
 
+const ITEM = 'id title kind status';
+/** The GraphQL documents the service registers. */
+export const DOCUMENTS = {
+  'add-item-v1': `mutation AddItem($title: String!, $kind: ItemKind!) {
+    addItem(title: $title, kind: $kind) { item { ${ITEM} } errors { __typename ... on Error { message } ... on TitleTaken { item { ${ITEM} } } } }
+  }`,
+  'items-v1': `query Items($statuses: [ItemStatus!], $first: Int, $after: Cursor) {
+    items(statuses: $statuses, first: $first, after: $after) { items { ${ITEM} } next }
+  }`,
+  'remove-item-v1': `mutation RemoveItem($id: ID!) { removeItem(id: $id) { id errors { __typename ... on Error { message } } } }`,
+  'mark-searching-v1': `mutation MarkSearching($id: ID!) { markItemSearching(id: $id) { item { ${ITEM} } errors { __typename ... on Error { message } } } }`,
+  'mark-obtaining-v1': `mutation MarkObtaining($id: ID!) { markItemObtaining(id: $id) { item { ${ITEM} } errors { __typename ... on Error { message } } } }`,
+  'mark-obtained-v1': `mutation MarkObtained($id: ID!) { markItemObtained(id: $id) { item { ${ITEM} } errors { __typename ... on Error { message } } } }`,
+};
+
 /**
- * The Connect service descriptor, from the contract connect-surface's
- * generator wrote (`proto/`) and `buf generate` turned into code (`gen/`):
+ * The service, as its package's main entry would export it. The Connect
+ * descriptor is from the contract connect-surface's generator wrote
+ * (`proto/`) and `buf generate` turned into code (`gen/`):
  * `npm run contract:fixture` writes both again after a schema change.
  */
-export { MediaWishlistService } from './gen/media_wishlist_pb.js';
+export const service: HostedService = {
+  name: SERVICE_NAME,
+  schema: read('schema.graphql'),
+  entitySpecs: [read('entities', 'item.yaml')],
+  documents: DOCUMENTS,
+  connectService: MediaWishlistService,
+  handlers,
+};
+
+export { MediaWishlistService };

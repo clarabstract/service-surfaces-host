@@ -6,11 +6,13 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Sql } from 'postgres';
 import { startLocalIssuer, type LocalIssuer } from 'jwt-tenant-auth/local-issuer';
-import { createService, newWireId, ServiceSettingsError, type SurfaceName } from '../../src/index.ts';
+import type { Surface as SurfaceName } from 'graphql-command-runner';
+import { ServiceConfigurationError } from '../../src/index.ts';
 import { itemTableSql } from '../fixtures/media-wishlist/service.ts';
 import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
-import { byId, listen, post, rawRequest, type Listening } from '../support/http.ts';
-import { AUDIENCE, DISCOVERY_PATH, PUBLIC_BASE_URL, READ, WRITE, settingsFor, tokens } from '../support/service-settings.ts';
+import { byId, post, rawRequest } from '../support/http.ts';
+import { newWireId } from '../support/ids.ts';
+import { AUDIENCE, DISCOVERY_PATH, PUBLIC_ADDRESS, READ, WRITE, host, settingsFor, tokens, type Hosted } from '../support/service-settings.ts';
 
 const CONNECT_PREFIX = '/media_wishlist.v1.MediaWishlistService/';
 const WIRE_ID = /^[0-7][0-9a-hjkmnp-tv-z]{25}$/;
@@ -145,7 +147,7 @@ describe('one service on all five surfaces', () => {
   let db: TestDatabase;
   let superuser: Sql;
   let issuer: LocalIssuer;
-  let http_: Listening;
+  let http_: Hosted;
   let token: ReturnType<typeof tokens>;
   let calls: ReturnType<typeof surfaceCalls>;
   let chat: string;
@@ -158,7 +160,7 @@ describe('one service on all five surfaces', () => {
     issuer = await startLocalIssuer({ mode: 'test' });
     token = tokens(issuer);
     chat = await token({ tenants: { [household]: ['CHAT'] } });
-    http_ = await listen(await createService(settingsFor(db, issuer)));
+    http_ = await host(settingsFor(db, issuer));
     calls = surfaceCalls(http_.url);
   });
   after(async () => {
@@ -251,12 +253,12 @@ describe('one service on all five surfaces', () => {
     await challenge.arrayBuffer();
     assert.equal(challenge.status, 401);
     const metadataUrl = /resource_metadata="([^"]+)"/.exec(challenge.headers.get('www-authenticate') ?? '')?.[1];
-    assert.equal(metadataUrl, `${PUBLIC_BASE_URL}${DISCOVERY_PATH}`, 'at the public address the settings give');
+    assert.equal(metadataUrl, `${PUBLIC_ADDRESS}${DISCOVERY_PATH}`, 'at the public address the settings give');
     assert.match(challenge.headers.get('www-authenticate') ?? '', new RegExp(`scope="${READ} ${WRITE}"`));
     const document = await (await fetch(`${http_.url}${new URL(metadataUrl!).pathname}`)).json();
     assert.equal(document.resource, AUDIENCE);
     assert.equal(new URL(document.resource).pathname, '/mcp', 'the resource is the endpoint that challenged');
-    assert.deepEqual(document.authorization_servers, [issuer.issuer]);
+    assert.deepEqual(document.authorization_servers, [issuer.trustedIssuer.issuer]);
     assert.deepEqual(document.scopes_supported, [READ, WRITE]);
   });
 
@@ -288,7 +290,7 @@ describe('switching a surface off', () => {
 
   for (const off of SURFACES) {
     it(`makes ${off}'s address like an unknown path, and leaves the others on`, async () => {
-      const http_ = await listen(await createService(settingsFor(db, issuer, { surfaces: { [off]: false } })));
+      const http_ = await host(settingsFor(db, issuer), { surfaces: { [off]: false } });
       try {
         const nowhere = await rawRequest(http_.port, head('/nowhere', { 'Content-Length': '0' }), { waitMs: 1500 });
         const { target, unknown, headers } = SURFACE_TARGETS[off];
@@ -306,17 +308,15 @@ describe('switching a surface off', () => {
     });
   }
 
-  it('refuses to start with Connect on and no Connect descriptor, naming the setting and the switch', async () => {
-    for (const connect of [undefined, {}]) {
-      await assert.rejects(createService(settingsFor(db, issuer, { connect: connect as never })), (error: unknown) => {
-        assert.ok(error instanceof ServiceSettingsError);
-        assert.deepEqual(error.problems.length, 1);
-        assert.match(error.message, /connect\.service must be the service descriptor/);
-        assert.match(error.message, /surfaces: \{ connect: false \}/);
+  it('refuses to start with Connect on and no Connect descriptor, naming the field', async () => {
+    for (const connectService of [undefined, {}]) {
+      await assert.rejects(host(settingsFor(db, issuer), { connectService: connectService as never }), (error: unknown) => {
+        assert.ok(error instanceof ServiceConfigurationError);
+        assert.deepEqual(error.problems.map((problem) => problem.name), ['connectService']);
         return true;
       });
     }
-    const http_ = await listen(await createService(settingsFor(db, issuer, { connect: undefined, surfaces: { connect: false } })));
+    const http_ = await host(settingsFor(db, issuer), { connectService: undefined as never, surfaces: { connect: false } });
     try {
       assert.ok(Array.isArray(await surfaceCalls(http_.url).rest.list(chat)), 'with Connect off it needs none');
     } finally {

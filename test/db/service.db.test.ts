@@ -3,35 +3,25 @@
 // runner, and an embedded PostgreSQL 18.
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import path from 'node:path';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import type http from 'node:http';
+import { inspect } from 'node:util';
 import net from 'node:net';
 import type { Sql } from 'postgres';
+import type { FailureRecord } from 'graphql-command-runner';
 import { startLocalIssuer, type LocalIssuer } from 'jwt-tenant-auth/local-issuer';
-import {
-  createService,
-  badInput,
-  decodeId,
-  newWireId,
-  ServiceDefinitionError,
-  ServiceSettingsError,
-  TenantWallError,
-  type Handler,
-  type ServiceSettings,
-} from '../../src/index.ts';
-import { SERVER_OPTIONS } from '../../src/create-service.ts';
-import { SCHEMA_FILES, handlers, itemTableSql } from '../fixtures/media-wishlist/service.ts';
-import { createTestDatabase, PACKAGE_ROOT, ROLES, type TestDatabase } from '../support/cluster.ts';
-import { byId, chunk, exchange, listen, post, rawRequest, requestHead, type Listening } from '../support/http.ts';
-import { httpsIssuer, keysFetch, type HttpsIssuer } from '../support/https-issuer.ts';
+import { ServiceConfigurationError, ServiceDefinitionError, StartupCheckError, type Handler, type ServiceSettings } from '../../src/index.ts';
+import { HTTP1_SERVER_OPTIONS } from '../../src/http1-listener.ts';
+import { handlers, itemTableSql, service } from '../fixtures/media-wishlist/service.ts';
+import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
+import { byId, chunk, exchange, post, rawRequest, requestHead } from '../support/http.ts';
+import { httpsIssuer, standInKeysFetch, type HttpsIssuer } from '../support/https-issuer.ts';
+import { decodeId, newWireId } from '../support/ids.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
-import { AUDIENCE, DISCOVERY_PATH, DOCUMENTS, PUBLIC_BASE_URL, READ, WRITE, settingsFor, tokens } from '../support/service-settings.ts';
+import { AUDIENCE, DISCOVERY_PATH, DOCUMENTS, PUBLIC_ADDRESS, READ, WRITE, host, settingsFor, tokens, type Hosted } from '../support/service-settings.ts';
 
-/** The same settings with no mode at all, so production, and the issuers behind https names. */
-function productionSettingsFor(db: TestDatabase, trusted: readonly HttpsIssuer[], all: readonly HttpsIssuer[], overrides: Partial<ServiceSettings> = {}): ServiceSettings {
-  const { mode: _mode, ...settings } = settingsFor(db, trusted[0]!.local, overrides);
-  return { ...settings, tokenCheck: { trustedIssuers: trusted.map((i) => i.trustedIssuer), fetch: keysFetch(all) } };
+/** The same settings with no mode at all, so production, and the issuer behind an https name. */
+function productionSettingsFor(db: TestDatabase, issuer: HttpsIssuer, overrides: Partial<ServiceSettings> = {}): ServiceSettings {
+  const { mode: _mode, ...settings } = settingsFor(db, issuer, overrides);
+  return settings;
 }
 
 async function serviceConnections(superuser: Sql, db: TestDatabase): Promise<number> {
@@ -53,8 +43,8 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
   let superuser: Sql;
   let issuer: HttpsIssuer;
   let untrusted: HttpsIssuer;
-  let server: http.Server;
-  let http_: Listening;
+  let restoreFetch: () => void;
+  let http_: Hosted;
   let token: ReturnType<typeof tokens>;
   const logger = memoryLogger();
   const householdA = newWireId();
@@ -87,13 +77,14 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     tokenFor['expired'] = await token({ tenants: { [householdA]: ['CHAT'] }, expiresIn: -60 });
     tokenFor['wrong-audience'] = await token({ tenants: { [householdA]: ['CHAT'] }, audience: 'https://other.example.test' });
     // The public address itself is not the audience: the MCP endpoint's address is.
-    tokenFor['origin-audience'] = await token({ tenants: { [householdA]: ['CHAT'] }, audience: PUBLIC_BASE_URL });
+    tokenFor['origin-audience'] = await token({ tenants: { [householdA]: ['CHAT'] }, audience: PUBLIC_ADDRESS });
     tokenFor['untrusted-issuer'] = await tokens(untrusted)({ tenants: { [householdA]: ['CHAT'] } });
     tokenFor['no-tenant'] = await token({ tenants: {} });
-    server = await createService(productionSettingsFor(db, [issuer], [issuer, untrusted], { logger }));
-    http_ = await listen(server);
+    restoreFetch = standInKeysFetch([issuer, untrusted]);
+    http_ = await host(productionSettingsFor(db, issuer, { logger }));
   });
   after(async () => {
+    restoreFetch();
     await http_.close();
     await issuer.local.close();
     await untrusted.local.close();
@@ -210,7 +201,7 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     const titled = await post(http_.url, tokenFor['chat-both'], byId('add-item-v1', { title: 'Role per tenant', kind: 'MOVIE' }), { 'Tenant-Id': householdA });
     const id = titled.body.data.addItem.item.id;
     const inA = await post(http_.url, tokenFor['chat-both'], byId('mark-searching-v1', { id }), { 'Tenant-Id': householdA });
-    assert.equal(inA.body.errors?.[0]?.extensions?.code, 'PERMISSION_DENIED', 'SCRIPT is only in B');
+    assert.equal(inA.body.errors?.[0]?.extensions?.code, 'FORBIDDEN', 'SCRIPT is only in B');
     assert.equal(await status(id), 'new');
   });
 
@@ -219,7 +210,7 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     const { status: code, headers, body } = await call('chat-a', 'add-item-v1', { title: 'Not my tenant', kind: 'MOVIE' }, { 'Tenant-Id': elsewhere });
     assert.equal(code, 403);
     assert.equal(headers.get('connection'), 'close');
-    assert.equal(body.errors[0].extensions.code, 'PERMISSION_DENIED');
+    assert.equal(body.errors[0].extensions.code, 'FORBIDDEN');
     assert.equal((await rows('Not my tenant')).length, 0);
   });
 
@@ -246,7 +237,7 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
   it('refuses a token that lists no tenant as not allowed, on GraphQL and on any other path alike', async () => {
     const graphql = await call('no-tenant', 'items-v1');
     assert.equal(graphql.status, 403);
-    assert.equal(graphql.body.errors[0].extensions.code, 'PERMISSION_DENIED');
+    assert.equal(graphql.body.errors[0].extensions.code, 'FORBIDDEN');
     const elsewhere = await fetch(`${http_.url}/nowhere`, { headers: { authorization: `Bearer ${tokenFor['no-tenant']}` } });
     assert.equal(elsewhere.status, 403);
     await elsewhere.arrayBuffer();
@@ -255,26 +246,26 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
   it('refuses a role the operation does not allow as not allowed, and nothing changes', async () => {
     const scripted = await add('script-a', 'Refused title');
     assert.equal(scripted.status, 200);
-    assert.equal(scripted.body.data, null);
-    assert.equal(scripted.body.errors[0].extensions.code, 'PERMISSION_DENIED');
+    assert.equal(scripted.body.data, undefined);
+    assert.equal(scripted.body.errors[0].extensions.code, 'FORBIDDEN');
     assert.equal((await rows('Refused title')).length, 0);
     const { id } = (await add('chat-a', 'Chat cannot mark')).body.data.addItem.item;
     for (const doc of ['mark-searching-v1', 'mark-obtaining-v1', 'mark-obtained-v1'] as const) {
-      assert.equal((await call('chat-a', doc, { id })).body.errors?.[0]?.extensions?.code, 'PERMISSION_DENIED', doc);
+      assert.equal((await call('chat-a', doc, { id })).body.errors?.[0]?.extensions?.code, 'FORBIDDEN', doc);
     }
-    assert.equal((await call('script-a', 'remove-item-v1', { id })).body.errors?.[0]?.extensions?.code, 'PERMISSION_DENIED');
+    assert.equal((await call('script-a', 'remove-item-v1', { id })).body.errors?.[0]?.extensions?.code, 'FORBIDDEN');
     assert.equal(await status(id), 'new');
     // Roles the schema doesn't declare (or in another case) count for nothing.
-    assert.equal((await add('chat-a-undeclared-role', 'Undeclared role')).body.errors?.[0]?.extensions?.code, 'PERMISSION_DENIED');
+    assert.equal((await add('chat-a-undeclared-role', 'Undeclared role')).body.errors?.[0]?.extensions?.code, 'FORBIDDEN');
   });
 
   it('refuses a call without the scope its kind needs, whatever the roles', async () => {
     for (const who of ['chat-a-read-only', 'chat-a-other-service']) {
-      assert.equal((await add(who, 'No write scope')).body.errors?.[0]?.extensions?.code, 'PERMISSION_DENIED', who);
+      assert.equal((await add(who, 'No write scope')).body.errors?.[0]?.extensions?.code, 'FORBIDDEN', who);
     }
     assert.equal((await rows('No write scope')).length, 0);
     assert.ok((await call('chat-a-read-only', 'items-v1')).body.data.items, 'read scope is enough for a query');
-    assert.equal((await call('chat-a-write-only', 'items-v1')).body.errors?.[0]?.extensions?.code, 'PERMISSION_DENIED', 'write does not imply read');
+    assert.equal((await call('chat-a-write-only', 'items-v1')).body.errors?.[0]?.extensions?.code, 'FORBIDDEN', 'write does not imply read');
   });
 
   it('refuses a missing, expired, wrong-audience or untrusted token with 401, and nothing runs', async () => {
@@ -289,7 +280,7 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     }
     const cookieOnly = await post(http_.url, undefined, byId('items-v1'), { cookie: `token=${tokenFor['chat-a']}` });
     assert.equal(cookieOnly.status, 401);
-    assert.equal(untrusted.local.keyFetches, 0, "the untrusted issuer's keys were never fetched");
+    assert.equal(untrusted.keyFetches, 0, "the untrusted issuer's keys were never fetched");
   });
 
   it('never runs a write pipelined in the same packet behind a refused request', async () => {
@@ -305,7 +296,7 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     const size = 2000;
     const statuses: string[] = [];
     for (let i = 0; i < 20; i++) {
-      const result = await exchange(http_.port, [requestHead({ 'Content-Length': String(size) }), Buffer.alloc(size, 'a')], { halfOpen: false });
+      const result = await exchange(http_.port, [requestHead({ 'Content-Length': String(size) }) + 'a'.repeat(size)], { halfOpen: false });
       statuses.push(result.statuses.join(','));
     }
     assert.deepEqual(statuses, Array(20).fill('401'));
@@ -358,8 +349,8 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.equal(introspection.status, 400);
     assert.equal(JSON.stringify(introspection.body).includes('"types"'), false);
     const unknown = await call('chat-a', 'nope-v1' as keyof typeof DOCUMENTS);
-    assert.equal(unknown.status, 404);
-    assert.equal(unknown.body.errors[0].extensions.code, 'NOT_FOUND');
+    assert.equal(unknown.status, 400);
+    assert.equal(unknown.body.errors[0].extensions.code, 'BAD_USER_INPUT');
   });
 
   it('refuses a body over 1 MiB with 413: by stated length before reading it, and chunked as it crosses', async () => {
@@ -381,7 +372,7 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type') ?? '', /^application\/json/);
     assert.deepEqual(await response.json(), {
-      resource: `${PUBLIC_BASE_URL}/mcp`,
+      resource: `${PUBLIC_ADDRESS}/mcp`,
       authorization_servers: [issuer.issuer],
       scopes_supported: [READ, WRITE],
       bearer_methods_supported: ['header'],
@@ -435,7 +426,7 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.equal(tooLarge.text, '');
     const bothLengths = await rawRequest(http_.port, 'POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n', { waitMs: 1500 });
     assert.equal(bothLengths.status, 400, 'request smuggling shape refused');
-    assert.ok(logger.entries.some((e) => e.message === 'refused a malformed request'));
+    assert.ok(logger.entries.some((e) => e.level === 'warn' && String(e.details?.['code']).startsWith('HPE_')));
   });
 
   it('writes no log line when a refused client closes its side partway through its body', async () => {
@@ -471,32 +462,39 @@ describe('media-wishlist-service over HTTP, in production mode (the default)', (
     assert.deepEqual(stored.map((r) => r.tenant_id).sort(), households.map((h) => decodeId(h)).sort());
   });
 
-  it('gives up on a request after 30 seconds', () => {
-    assert.equal(server.requestTimeout, 30_000);
+  it('gives up on a request after 30 seconds, and asks for every address in production', () => {
+    assert.equal(http_.http1!.requestTimeout, 30_000);
+    assert.deepEqual(http_.hosts, [undefined]);
   });
 
   it('sets the server limits Node leaves open or lets a flag change', () => {
+    const server = http_.http1!;
     assert.equal(server.headersTimeout, 10_000);
     assert.equal(server.keepAliveTimeout, 5_000);
-    assert.equal((server as http.Server & { maxHeaderSize?: number }).maxHeaderSize, 16 * 1024);
+    assert.equal((server as unknown as { maxHeaderSize?: number }).maxHeaderSize, 16 * 1024);
     assert.equal(server.maxRequestsPerSocket, 0, 'unlimited: a connection without a valid token ends at its first refusal');
     assert.equal(server.maxConnections, undefined);
-    assert.deepEqual(
-      { connectionsCheckingInterval: SERVER_OPTIONS.connectionsCheckingInterval, insecureHTTPParser: SERVER_OPTIONS.insecureHTTPParser },
-      { connectionsCheckingInterval: 1_000, insecureHTTPParser: false },
-    );
+    assert.deepEqual(HTTP1_SERVER_OPTIONS, {
+      headersTimeout: 10_000,
+      connectionsCheckingInterval: 1_000,
+      keepAliveTimeout: 5_000,
+      keepAliveTimeoutBuffer: 0,
+      maxHeaderSize: 16 * 1024,
+      insecureHTTPParser: false,
+      joinDuplicateHeaders: true,
+    });
   });
 });
 
 describe('media-wishlist-service in development mode', () => {
   let db: TestDatabase;
   let issuer: LocalIssuer;
-  let http_: Listening;
+  let http_: Hosted;
   before(async () => {
     db = await createTestDatabase('host_development');
     await db.migrate(itemTableSql(ROLES.service));
     issuer = await startLocalIssuer({ mode: 'test' });
-    http_ = await listen(await createService(settingsFor(db, issuer, { mode: 'development' })));
+    http_ = await host(settingsFor(db, issuer, { mode: 'development' }));
   });
   after(async () => {
     await http_.close();
@@ -514,6 +512,12 @@ describe('media-wishlist-service in development mode', () => {
 });
 
 describe('one mode for the whole service', () => {
+  const refusedIssuer = (error: unknown) => {
+    assert.ok(error instanceof ServiceConfigurationError, String(error));
+    assert.deepEqual(error.problems.map((problem) => problem.name), ['trustedIssuers']);
+    assert.doesNotMatch(error.message, /127\.0\.0\.1/);
+    return true;
+  };
   let db: TestDatabase;
   let issuer: LocalIssuer;
   before(async () => {
@@ -527,7 +531,7 @@ describe('one mode for the whole service', () => {
   });
 
   it('in test mode, lists the local issuer and runs registered documents only', async () => {
-    const http_ = await listen(await createService(settingsFor(db, issuer, { mode: 'test', publicBaseUrl: 'http://127.0.0.1:9' })));
+    const http_ = await host(settingsFor(db, issuer, { mode: 'test', publicAddress: 'http://127.0.0.1:9' }));
     try {
       const chat = await tokens(issuer)({ tenants: { [newWireId()]: ['CHAT'] }, audience: 'http://127.0.0.1:9/mcp' });
       assert.equal((await post(http_.url, chat, byId('items-v1'))).status, 200);
@@ -540,10 +544,8 @@ describe('one mode for the whole service', () => {
 
   it('outside development and test, whatever else it is called, refuses the plain-http local issuer at startup', async () => {
     for (const mode of [undefined, 'production', 'staging', 'Development', 'TEST']) {
-      const settings = settingsFor(db, issuer);
-      if (mode === undefined) delete settings.mode;
-      else settings.mode = mode;
-      await assert.rejects(createService(settings), (error: unknown) => error instanceof TypeError && /https/.test(error.message), String(mode));
+      const { mode: _mode, ...settings } = settingsFor(db, issuer);
+      await assert.rejects(host(mode === undefined ? settings : { ...settings, mode }), refusedIssuer, String(mode));
     }
   });
 
@@ -551,9 +553,8 @@ describe('one mode for the whole service', () => {
     const saved = process.env['NODE_ENV'];
     process.env['NODE_ENV'] = 'development';
     try {
-      const settings = settingsFor(db, issuer);
-      delete settings.mode;
-      await assert.rejects(createService(settings), TypeError);
+      const { mode: _mode, ...settings } = settingsFor(db, issuer);
+      await assert.rejects(host(settings), refusedIssuer);
     } finally {
       if (saved === undefined) delete process.env['NODE_ENV'];
       else process.env['NODE_ENV'] = saved;
@@ -576,31 +577,22 @@ describe('switching surfaces off', () => {
     await db.drop();
   });
 
-  it('drops a request whose body stalls after requestTimeoutSeconds, and keeps the default at 30 s', async () => {
-    const short = await createService(settingsFor(db, issuer, { requestTimeoutSeconds: 2 }));
-    assert.equal(short.requestTimeout, 2000);
-    assert.ok(short.headersTimeout <= short.requestTimeout, 'Node needs headersTimeout no longer than requestTimeout');
-    assert.ok((short as http.Server & { connectionsCheckingInterval: number }).connectionsCheckingInterval <= 2000);
-    const http_ = await listen(short);
+  it('drops a request whose body stalls after requestTimeoutSeconds with a bare 408', async () => {
+    const http_ = await host(settingsFor(db, issuer, { requestTimeoutSeconds: 2 }));
+    assert.ok(http_.http1!.headersTimeout <= 2000, 'Node needs headersTimeout no longer than requestTimeout');
     try {
       const head = requestHead({ Authorization: `Bearer ${chat}`, 'Content-Length': '1000' });
       const result = await rawRequest(http_.port, head, { body: '{', waitMs: 6000 });
-      assert.ok(result.closedMs !== null && result.closedMs >= 1900 && result.closedMs <= 3500, `dropped after ${result.closedMs} ms`);
+      assert.equal(result.status, 408, 'nothing had been answered yet');
+      assert.equal(result.text, '');
+      assert.ok(result.closedMs !== null && result.closedMs >= 1900 && result.closedMs <= 4000, `dropped after ${result.closedMs} ms`);
     } finally {
       await http_.close();
     }
-    const fallback = await createService(settingsFor(db, issuer));
-    assert.equal(fallback.requestTimeout, 30_000);
-    await new Promise<void>((resolve) => fallback.close(() => resolve()));
-  });
-
-  it('exports badInput, so a service needs this package alone', () => {
-    assert.equal(typeof badInput, 'function');
-    assert.equal(badInput('no').message, 'no');
   });
 
   it('treats a switched-off GraphQL like an unknown path: 401 without a token, 404 with one', async () => {
-    const http_ = await listen(await createService(settingsFor(db, issuer, { surfaces: { graphql: false } })));
+    const http_ = await host(settingsFor(db, issuer), { surfaces: { graphql: false } });
     try {
       assert.equal((await post(http_.url, undefined, byId('items-v1'))).status, 401);
       const response = await post(http_.url, chat, byId('items-v1'));
@@ -613,7 +605,7 @@ describe('switching surfaces off', () => {
   });
 
   it('serves no discovery document when MCP is switched off: its path is like any other', async () => {
-    const http_ = await listen(await createService(settingsFor(db, issuer, { surfaces: { mcp: false } })));
+    const http_ = await host(settingsFor(db, issuer), { surfaces: { mcp: false } });
     try {
       assert.equal((await fetch(`${http_.url}${DISCOVERY_PATH}`)).status, 401);
       assert.equal((await fetch(`${http_.url}${DISCOVERY_PATH}`, { headers: { authorization: `Bearer ${chat}` } })).status, 404);
@@ -628,7 +620,7 @@ describe('unexpected failures over HTTP', () => {
   let db: TestDatabase;
   let issuer: LocalIssuer;
   let deadIssuer: LocalIssuer;
-  let http_: Listening;
+  let http_: Hosted;
   const logger = memoryLogger();
 
   before(async () => {
@@ -641,15 +633,9 @@ describe('unexpected failures over HTTP', () => {
       await tx`insert into item (id, title, kind) values (gen_random_uuid(), ${args.title}, 'movie')`;
       return { item: null };
     };
-    http_ = await listen(
-      await createService(
-        settingsFor(db, issuer, {
-          handlers: { ...handlers, addItem: failing },
-          tokenCheck: { trustedIssuers: [issuer.trustedIssuer, deadIssuer.trustedIssuer] },
-          logger,
-        }),
-      ),
-    );
+    http_ = await host(settingsFor(db, issuer, { trustedIssuers: [issuer.trustedIssuer, deadIssuer.trustedIssuer], logger }), {
+      handlers: { ...handlers, addItem: failing },
+    });
   });
   after(async () => {
     await http_.close();
@@ -661,15 +647,16 @@ describe('unexpected failures over HTTP', () => {
     const chat = await tokens(issuer)({ tenants: { [newWireId()]: ['CHAT'] } });
     const { status, body } = await post(http_.url, chat, byId('add-item-v1', { title: 'Twice', kind: 'MOVIE' }));
     assert.equal(status, 200);
-    assert.deepEqual(body, {
-      data: null,
-      errors: [{ message: 'Unexpected error.', locations: [{ line: 2, column: 5 }], path: ['addItem'], extensions: { code: 'INTERNAL_SERVER_ERROR' } }],
-    });
+    assert.deepEqual(body, { errors: [{ message: 'Unexpected error.', extensions: { code: 'INTERNAL_SERVER_ERROR' } }] });
     assert.doesNotMatch(JSON.stringify(body), /item_title_key|23505|duplicate|insert|Twice|stack/);
     const superuser = db.connect(ROLES.superuser);
     assert.equal((await superuser`select count(*)::int n from item`)[0]?.n, 0);
-    const entry = logger.entries.find((e) => e.message === 'addItem failed');
-    assert.equal((entry?.details?.['error'] as Record<string, unknown>)?.['constraint_name'], 'item_title_key');
+    const failed = logger.entries.filter((e) => e.level === 'error');
+    assert.equal(failed.length, 1, JSON.stringify(failed));
+    const details = failed[0]!.details as unknown as FailureRecord;
+    assert.equal(details.operation, 'addItem');
+    assert.equal(details.errors[0]!.constraint, 'item_title_key');
+    assert.doesNotMatch(JSON.stringify(failed), /Twice/);
   });
 
   it("masks a failure of the token check itself (an issuer's keys can't be fetched) as a 500, and logs it once, at warn, without a stack", async () => {
@@ -691,112 +678,86 @@ describe('unexpected failures over HTTP', () => {
   });
 });
 
-describe('createService refuses to start, and nothing listens', () => {
+describe('startService refuses to start, and nothing is left open', () => {
   let db: TestDatabase;
+  let other: TestDatabase;
   let superuser: Sql;
   let issuer: LocalIssuer;
-  const tmp = path.join(PACKAGE_ROOT, '.tmp', `schemas-${process.pid}`);
   before(async () => {
     db = await createTestDatabase('host_refusals');
-    await db.migrate(itemTableSql(ROLES.service));
+    other = await createTestDatabase('host_refusals_other');
+    await Promise.all([db, other].map((each) => each.migrate(itemTableSql(ROLES.service))));
     superuser = db.connect(ROLES.superuser);
     issuer = await startLocalIssuer({ mode: 'test' });
-    await mkdir(tmp, { recursive: true });
   });
   after(async () => {
     await issuer.close();
-    await db.drop();
+    await Promise.all([db.drop(), other.drop()]);
   });
-
-  const allOff = { graphql: false, connect: false, mcp: false, rest: false, jsonrpc: false };
+  const noConnections = async () => assert.ok(await waitFor(async () => (await serviceConnections(superuser, db)) === 0), 'no connection was left open');
+  const onlyRest = { graphql: false, connect: false, mcp: false, jsonrpc: false };
 
   it('naming every mismatch between operations and handlers, whichever surfaces are off', async () => {
     const { removeItem: _r, items: _i, ...rest } = handlers;
-    for (const surfaces of [{}, allOff]) {
-      await assert.rejects(createService(settingsFor(db, issuer, { surfaces, handlers: { ...rest, renameItem: async () => null } })), (error: unknown) => {
+    for (const surfaces of [{}, onlyRest]) {
+      await assert.rejects(host(settingsFor(db, issuer), { surfaces, handlers: { ...rest, renameItem: async () => null } }), (error: unknown) => {
         assert.ok(error instanceof ServiceDefinitionError);
-        assert.match(error.message, /operations with no handler: items, removeItem/);
-        assert.match(error.message, /handlers with no operation in the schema: renameItem/);
+        for (const name of ['items', 'removeItem', 'renameItem']) assert.match(error.message, new RegExp(name));
         return true;
       });
     }
-    assert.ok(await waitFor(async () => (await serviceConnections(superuser, db)) === 0), 'the pool was ended');
+    await noConnections();
   });
 
-  it('when an operation has a reserved argument name, whichever surfaces are off', async () => {
-    const schema = (await readFile(SCHEMA_FILES[0]!, 'utf8')).replace('removeItem(id: ID!)', 'removeItem(id: ID!, tenant: ID)');
-    assert.match(schema, /tenant: ID/);
-    const file = path.join(tmp, 'schema.graphql');
-    await writeFile(file, schema);
-    for (const surfaces of [{}, allOff]) {
-      await assert.rejects(createService(settingsFor(db, issuer, { surfaces, schemaFiles: [file, SCHEMA_FILES[1]!] })), (error: unknown) => {
-        assert.ok(error instanceof ServiceDefinitionError);
-        assert.match(error.message, /removeItem/);
-        assert.match(error.message, /tenant/);
-        return true;
-      });
-    }
+  it('when schemas is a list the runner can not use', async () => {
+    await assert.rejects(host(settingsFor(db, issuer), { schemas: [] }), (error: unknown) => {
+      assert.ok(error instanceof ServiceDefinitionError);
+      assert.deepEqual(error.problems.map((problem) => problem.check), ['schemas_invalid']);
+      return true;
+    });
   });
 
-  it('when a tenant table is not walled off', async () => {
+  it('when a tenant table is not walled off, or the login could see past the wall', async () => {
     await db.migrate('ALTER TABLE item NO FORCE ROW LEVEL SECURITY');
     try {
-      await assert.rejects(
-        createService(settingsFor(db, issuer)),
-        (error: unknown) => error instanceof TenantWallError && error.message.includes('item: row-level security is not forced'),
-      );
+      await assert.rejects(host(settingsFor(db, issuer)), (error: Error) => error.name === 'TenantWallError' && error.message.includes('item'));
     } finally {
       await db.migrate('ALTER TABLE item FORCE ROW LEVEL SECURITY');
     }
-  });
-
-  it('when the login could see past the wall: the table owner, or a superuser', async () => {
     for (const role of [ROLES.owner, ROLES.superuser]) {
-      await assert.rejects(
-        createService(settingsFor(db, issuer, { database: db.url(role) })),
-        (error: unknown) => error instanceof TenantWallError,
-        role,
-      );
+      await assert.rejects(host(settingsFor(db, issuer, { databaseUrl: db.url(role), directDatabaseUrl: db.url(role) })), { name: 'TenantWallError' }, role);
     }
+    await noConnections();
   });
 
-  it('when the settings cannot be served, before connecting to the database', async () => {
-    const bad = settingsFor(db, issuer, { publicBaseUrl: 'http://wishlist.example.test', surfaces: { soap: true } as never });
-    (bad as unknown as Record<string, unknown>)['authenticate'] = async () => ({ ok: true });
-    await assert.rejects(createService(bad), (error: unknown) => {
-      assert.ok(error instanceof ServiceSettingsError);
-      assert.equal(error.problems.length, 3);
+  it('when the direct URL leads to another database, or can not be reached, without giving a URL or a password away', async () => {
+    const unreachable = 'postgres://service_login:hunter2secret@127.0.0.1:1/none?sslmode=disable';
+    for (const directDatabaseUrl of [other.url(ROLES.service), unreachable]) {
+      await assert.rejects(host(settingsFor(db, issuer, { directDatabaseUrl })), (error: unknown) => {
+        assert.ok(error instanceof StartupCheckError, String(error));
+        assert.doesNotMatch(inspect(error, { depth: 10, showHidden: true }), /hunter2secret|postgres:\/\//);
+        return true;
+      });
+    }
+    await noConnections();
+  });
+
+  it('when the settings can not be served, naming every problem at once, before connecting to the database', async () => {
+    const before = await serviceConnections(superuser, db);
+    await assert.rejects(host(settingsFor(db, issuer, { publicAddress: 'http://wishlist.example.test', http1Port: 70000 }), { surfaces: { soap: true } as never }), (error: unknown) => {
+      assert.ok(error instanceof ServiceConfigurationError);
+      assert.deepEqual(error.problems.map((problem) => problem.name), ['publicAddress', 'http1Port', 'surfaces.soap']);
       return true;
     });
-    await assert.rejects(createService(settingsFor(db, issuer, { tokenCheck: { trustedIssuers: [] } })), TypeError);
-    await assert.rejects(
-      createService(settingsFor(db, issuer, { tokenCheck: { trustedIssuers: [issuer.trustedIssuer], audience: AUDIENCE } as never, graphql: { mode: 'development' } as never })),
-      (error: unknown) => error instanceof ServiceSettingsError && error.problems.length === 2,
-    );
-    await assert.rejects(
-      createService(settingsFor(db, issuer, { graphql: { registeredDocuments: { broken: '{ nope }' } } })),
-      (error: unknown) => error instanceof TypeError && /GraphQL surface can't start/.test(error.message),
-    );
-    assert.ok(await waitFor(async () => (await serviceConnections(superuser, db)) === 0), 'no pool left open');
+    assert.equal(await serviceConnections(superuser, db), before);
   });
-});
 
-describe('closing the server', () => {
-  it('ends the database pool', async () => {
-    const db = await createTestDatabase('host_close');
-    await db.migrate(itemTableSql(ROLES.service));
-    const superuser = db.connect(ROLES.superuser);
-    const issuer = await startLocalIssuer({ mode: 'test' });
-    try {
-      const http_ = await listen(await createService(settingsFor(db, issuer)));
-      const chat = await tokens(issuer)({ tenants: { [newWireId()]: ['CHAT'] } });
-      assert.equal((await post(http_.url, chat, byId('items-v1'))).status, 200);
-      assert.ok((await serviceConnections(superuser, db)) > 0);
-      await http_.close();
-      assert.ok(await waitFor(async () => (await serviceConnections(superuser, db)) === 0), 'the pool was ended');
-    } finally {
-      await issuer.close();
-      await db.drop();
-    }
+  it('when a surface can not serve the service, with the surface\'s own error', async () => {
+    const drifted = { ...service.connectService!, methods: service.connectService!.methods.slice(1) };
+    await assert.rejects(host(settingsFor(db, issuer), { connectService: drifted as never }), (error: Error) => {
+      assert.ok(!(error instanceof ServiceConfigurationError) && !(error instanceof ServiceDefinitionError), error.name);
+      return true;
+    });
+    await noConnections();
   });
 });

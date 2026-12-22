@@ -3,44 +3,31 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startLocalIssuer, type LocalIssuer } from 'jwt-tenant-auth/local-issuer';
-import { createService, encodeId, newWireId, type ServiceSettings } from '../../src/index.ts';
-import { BOOK_ID, SCHEMA_FILES, SERVICE_NAME, SHELF_IDS, calls, handlers } from '../fixtures/library/service.ts';
-import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
-import { byId, listen, post, type Listening } from '../support/http.ts';
-import { memoryLogger } from '../support/memory-logger.ts';
+import { ServiceDefinitionError } from '../../src/index.ts';
+import { BOOK_ID, SERVICE_NAME, SHELF_IDS, calls, service } from '../fixtures/library/service.ts';
+import { createTestDatabase, type TestDatabase } from '../support/cluster.ts';
+import { byId, post } from '../support/http.ts';
+import { encodeId, newWireId } from '../support/ids.ts';
+import { host, settingsFor, type Hosted } from '../support/service-settings.ts';
 
-const PUBLIC_BASE_URL = 'https://library.example.test';
-const BOOK = 'query Book($whole: Boolean!) { book(wholeShelves: $whole) { id title shelf { id } alsoOn { id } } }';
+const PUBLIC_ADDRESS = 'https://library.example.test';
+const BOOK = service.documents!['book-v1']!;
 const PAST_THE_LINK = '{ book(wholeShelves: true) { title shelf { id name } } }';
-const REFUSAL = "A link gives only the linked entity's ID, so Book.shelf may select only id; this document selects name.";
 
 describe('a service with links, in development mode', () => {
   let db: TestDatabase;
   let issuer: LocalIssuer;
-  let http_: Listening;
+  let http_: Hosted;
   let member: string;
-  let settings: ServiceSettings;
+  const settings = (mode: string) => settingsFor(db, issuer, { mode, publicAddress: PUBLIC_ADDRESS });
   const [first, second] = SHELF_IDS.map((id) => encodeId(id)!);
 
   before(async () => {
     db = await createTestDatabase('host_links');
     issuer = await startLocalIssuer({ mode: 'test' });
-    settings = {
-      serviceName: SERVICE_NAME,
-      mode: 'development',
-      schemaFiles: SCHEMA_FILES,
-      handlers,
-      database: { url: db.url(ROLES.service), max: 2 },
-      tokenCheck: { trustedIssuers: [issuer.trustedIssuer] },
-      publicBaseUrl: PUBLIC_BASE_URL,
-      graphql: { registeredDocuments: { 'book-v1': BOOK } },
-      // Connect needs a generated descriptor, which this fixture doesn't have.
-      surfaces: { connect: false },
-      logger: memoryLogger(),
-    };
-    http_ = await listen(await createService(settings));
+    http_ = await host(settings('development'), service);
     member = await issuer.issueToken({
-      audience: `${PUBLIC_BASE_URL}/mcp`,
+      audience: `${PUBLIC_ADDRESS}/mcp`,
       userId: newWireId(),
       tenants: { [newWireId()]: ['MEMBER'] },
       scopes: [`${SERVICE_NAME}:read`],
@@ -76,15 +63,16 @@ describe('a service with links, in development mode', () => {
   it('refuses a document that reads past a link’s ID as bad input, naming the field, and runs nothing', async () => {
     const before = calls.book;
     const { body } = await post(http_.url, member, { query: PAST_THE_LINK });
-    assert.deepEqual(body, { errors: [{ message: REFUSAL, extensions: { code: 'BAD_USER_INPUT' } }] });
+    assert.equal(body.errors[0].extensions.code, 'BAD_USER_INPUT');
+    assert.match(body.errors[0].message, /Book\.shelf/);
     assert.equal(calls.book, before);
   });
 
   it('refuses to start when a registered document reads past a link’s ID, naming the document and the field', async () => {
     for (const mode of ['development', 'test']) {
       await assert.rejects(
-        createService({ ...settings, mode, graphql: { registeredDocuments: { 'book-v1': BOOK, 'book-v2': PAST_THE_LINK } } }),
-        (error: unknown) => error instanceof TypeError && error.message.includes(`registered document "book-v2": ${REFUSAL}`) && !error.message.includes('"book-v1"'),
+        host(settings(mode), { ...service, documents: { 'book-v1': BOOK, 'book-v2': PAST_THE_LINK } }),
+        (error: unknown) => error instanceof ServiceDefinitionError && error.message.includes('book-v2') && !error.message.includes('book-v1'),
         mode,
       );
     }

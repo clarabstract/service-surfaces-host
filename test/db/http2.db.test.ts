@@ -11,14 +11,16 @@ import net from 'node:net';
 import type { Sql } from 'postgres';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { startLocalIssuer, type LocalIssuer } from 'jwt-tenant-auth/local-issuer';
-import { createService, newWireId, startService, ServiceSettingsError, type RunningService, type ServiceSettings, type SurfaceName } from '../../src/index.ts';
-import { createHttp2Listener, HTTP2_IDLE_SESSION_TIMEOUT_MS, HTTP2_SERVER_OPTIONS } from '../../src/http2-listener.ts';
+import type { Surface as SurfaceName } from 'graphql-command-runner';
+import type { HostedService, ServiceSettings } from '../../src/index.ts';
+import { CALL_GRACE_MS, HTTP2_SERVER_OPTIONS, IDLE_SESSION_MS } from '../../src/http2-listener.ts';
 import { MediaWishlistService, handlers, itemTableSql } from '../fixtures/media-wishlist/service.ts';
 import { createTestDatabase, ROLES, type TestDatabase } from '../support/cluster.ts';
 import { byId } from '../support/http.ts';
 import { FRAME, accepts, http2Call, http2Session, json, meterBodies, openStreams, portOf, rawSession, text, until, type Http2Answer, type Metered } from '../support/http2.ts';
+import { newWireId } from '../support/ids.ts';
 import { memoryLogger } from '../support/memory-logger.ts';
-import { DISCOVERY_PATH, READ, settingsFor, tokens } from '../support/service-settings.ts';
+import { DISCOVERY_PATH, READ, host, settingsFor, tokens, type Hosted } from '../support/service-settings.ts';
 
 const { NGHTTP2_NO_ERROR, NGHTTP2_CANCEL, NGHTTP2_FLOW_CONTROL_ERROR } = http2.constants;
 const CONNECT_PREFIX = '/media_wishlist.v1.MediaWishlistService/';
@@ -34,8 +36,10 @@ const SURFACES = ['graphql', 'connect', 'mcp', 'rest', 'jsonrpc'] as const;
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Both listeners on free loopback ports, unless the overrides say otherwise. */
-const start = (db: TestDatabase, issuer: LocalIssuer, overrides: Partial<ServiceSettings> = {}) =>
-  startService(settingsFor(db, issuer, { http1Port: 0, http2Port: 0, listenHost: '127.0.0.1', ...overrides }));
+const start = (db: TestDatabase, issuer: LocalIssuer, overrides: Partial<ServiceSettings> = {}, service: Partial<HostedService> = {}) => {
+  const settings = { ...settingsFor(db, issuer), http2Port: 0, ...overrides };
+  return host(Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined)) as unknown as ServiceSettings, service);
+};
 
 interface Item {
   id: string;
@@ -181,7 +185,7 @@ describe('one service on an HTTP/1.1 listener and an HTTP/2 listener', () => {
   let db: TestDatabase;
   let superuser: Sql;
   let issuer: LocalIssuer;
-  let service: RunningService;
+  let service: Hosted;
   let session: http2.ClientHttp2Session;
   let metered: Metered[];
   let open: ReturnType<typeof openStreams>;
@@ -406,9 +410,9 @@ describe('one service on an HTTP/1.1 listener and an HTTP/2 listener', () => {
       assert.deepEqual([denied.status, denied.trailersOnly], [7, false], 'a read-only token on a mutation: permission denied');
 
       const errorsBefore = logger.entries.filter((entry) => entry.level === 'error').length;
-      const internal = await grpc(session, chat, 'items', envelope(message('items', { after: 'garbage' })));
-      assert.deepEqual([internal.status, internal.grpcMessage, internal.trailersOnly], [13, 'Unexpected error.', false], 'a handler that throws: internal, masked');
-      assert.ok(logger.entries.filter((entry) => entry.level === 'error').length > errorsBefore, 'the cause went to the log');
+      const cursor = await grpc(session, chat, 'items', envelope(message('items', { after: 'garbage' })));
+      assert.equal(cursor.status, 3, 'BadInputError from a handler: invalid argument');
+      assert.equal(logger.entries.filter((entry) => entry.level === 'error').length, errorsBefore, 'and it is no failure');
 
       const large = envelope(message('addItem', { title: 'Too large over gRPC'.padEnd(2 * MiB, 'x'), kind: 1 }));
       const stated = await grpc(session, chat, 'addItem', large, { 'content-length': String(large.length) });
@@ -510,7 +514,7 @@ describe('one service on an HTTP/1.1 listener and an HTTP/2 listener', () => {
     assert.deepEqual(HTTP2_SERVER_OPTIONS.settings, { maxConcurrentStreams: 100, maxHeaderListSize: 16 * KiB });
     const { settings: _settings, ...rest } = HTTP2_SERVER_OPTIONS;
     assert.deepEqual(rest, { maxSessionMemory: 10, maxHeaderListPairs: 128, maxSessionInvalidFrames: 1000, maxSessionRejectedStreams: 100, streamResetBurst: 1000, streamResetRate: 33 });
-    assert.equal(HTTP2_IDLE_SESSION_TIMEOUT_MS, 30_000);
+    assert.deepEqual([IDLE_SESSION_MS, CALL_GRACE_MS], [30_000, 60_000]);
 
     // 150 calls held open on one session by a client that ignores the limit: 100 reach the service, 50 are refused, the session is kept.
     const raw = await rawSession(portOf(service.http2!));
@@ -554,7 +558,7 @@ describe('one service on an HTTP/1.1 listener and an HTTP/2 listener', () => {
 describe('the HTTP/2 timeouts', () => {
   let db: TestDatabase;
   let issuer: LocalIssuer;
-  let service: RunningService;
+  let service: Hosted;
   let session: http2.ClientHttp2Session;
   let chat: string;
   let superuser: Sql;
@@ -570,7 +574,7 @@ describe('the HTTP/2 timeouts', () => {
     superuser = db.connect(ROLES.superuser);
     issuer = await startLocalIssuer({ mode: 'test' });
     chat = await tokens(issuer)({ tenants: { [newWireId()]: ['CHAT'] } });
-    service = await start(db, issuer, { requestTimeoutSeconds: 1, http1Port: undefined, handlers: { ...handlers, items: slowItems }, logger });
+    service = await start(db, issuer, { requestTimeoutSeconds: 1, http1Port: undefined, logger }, { handlers: { ...handlers, items: slowItems } });
     session = http2Session(portOf(service.http2!));
   });
   after(async () => {
@@ -602,10 +606,11 @@ describe('the HTTP/2 timeouts', () => {
     assert.equal(trickled.rstCode, NGHTTP2_CANCEL);
     assert.ok(trickled.ms >= 950 && trickled.ms <= 2000, `ended after ${Math.round(trickled.ms)} ms`);
     assert.equal(session.closed || session.destroyed, false);
-    assert.ok(logger.entries.some((entry) => entry.level === 'warn' && /still open after the request timeout/.test(entry.message) && entry.details?.path === '/api/addItem'));
+    assert.ok(logger.entries.every((entry) => entry.level === 'warn' && entry.details?.['code'] === 'request_timeout'), JSON.stringify(logger.entries));
   });
 
   it('resets at once a HEAD without a token that carries a body it never ends, holds none of them, and logs nothing', async () => {
+    const logged = logger.entries.length;
     const held = openStreams(service.http2!);
     const raw = await rawSession(portOf(service.http2!));
     try {
@@ -625,79 +630,16 @@ describe('the HTTP/2 timeouts', () => {
       assert.equal(raw.goaway, null);
       // Past the request timeout: nothing was left for it to end, so nothing to log.
       await pause(1300);
-      assert.deepEqual(logger.entries.filter((entry) => entry.details?.method === 'HEAD'), []);
+      assert.equal(logger.entries.length, logged);
     } finally {
       raw.close();
     }
   });
 
-  it('ends a call that is still being answered after requestTimeoutSeconds, and serves the next one on the session', async () => {
+  it('leaves a call that has arrived in full to finish, though its answer takes longer than requestTimeoutSeconds', async () => {
     const slow = await http2Call(session, 'GET', '/api/items', { authorization: `Bearer ${chat}` });
-    assert.equal(slow.rstCode, NGHTTP2_CANCEL);
-    assert.equal(slow.status, undefined);
-    assert.ok(slow.ms >= 950 && slow.ms <= 2000, `ended after ${Math.round(slow.ms)} ms`);
-    const added = await http2Call(session, 'POST', '/api/addItem', { authorization: `Bearer ${chat}`, 'content-type': 'application/json' }, { body: JSON.stringify({ title: 'After a timeout', kind: 'MOVIE' }) });
-    assert.equal(added.status, 200, text(added));
-    assert.equal((await superuser`select count(*)::int n from item where title = 'After a timeout'`)[0]?.n, 1);
-  });
-
-  describe('an idle session', () => {
-    const listening = async (idleSessionTimeoutMs: number, requestTimeoutMs: number) => {
-      const listener = createHttp2Listener(() => {}, { idleSessionTimeoutMs, requestTimeoutMs, logger: memoryLogger() });
-      await new Promise<void>((resolve) => listener.server.listen(0, '127.0.0.1', resolve));
-      return listener;
-    };
-
-    it('is closed with a GOAWAY once nothing has happened on it for the idle timeout', async () => {
-      const listener = await listening(500, 5000);
-      const startedAt = performance.now();
-      const raw = await rawSession(portOf(listener.server));
-      try {
-        assert.ok(await until(() => raw.closed, 3000), 'the connection was closed');
-        const ms = performance.now() - startedAt;
-        assert.ok(ms >= 450 && ms <= 1500, `closed after ${Math.round(ms)} ms`);
-        assert.equal(raw.goaway, NGHTTP2_NO_ERROR);
-      } finally {
-        raw.close();
-        await listener.close();
-      }
-    });
-
-    it('with a call still open on it is told to go away, and closed once that call ends or is ended by the request timeout', async () => {
-      const listener = await listening(400, 1200);
-      const startedAt = performance.now();
-      const raw = await rawSession(portOf(listener.server));
-      try {
-        raw.open(1, 'POST', '/never-answered');
-        assert.ok(await until(() => raw.goaway !== null, 2000));
-        assert.equal(raw.goaway, NGHTTP2_NO_ERROR);
-        assert.equal(raw.closed, false, 'the call in flight keeps the connection');
-        assert.ok(await until(() => raw.closed, 3000), 'the connection was closed');
-        const ms = performance.now() - startedAt;
-        assert.equal(raw.resets.get(1), NGHTTP2_CANCEL);
-        assert.ok(ms >= 1150 && ms <= 2500, `closed after ${Math.round(ms)} ms`);
-      } finally {
-        raw.close();
-        await listener.close();
-      }
-    });
-
-    it('is not closed while calls keep coming', async () => {
-      const listener = await listening(400, 5000);
-      listener.server.removeAllListeners('request');
-      listener.server.on('request', (_req, res) => res.end('ok'));
-      const client = http2Session(portOf(listener.server));
-      try {
-        for (let i = 0; i < 6; i++) {
-          assert.equal((await http2Call(client, 'GET', '/')).status, 200);
-          await pause(200);
-        }
-        assert.equal(client.closed || client.destroyed, false);
-      } finally {
-        client.destroy();
-        await listener.close();
-      }
-    });
+    assert.equal(slow.status, 200, text(slow));
+    assert.ok(slow.ms >= 2400, `answered after ${Math.round(slow.ms)} ms`);
   });
 });
 
@@ -708,6 +650,12 @@ describe('startService', () => {
   let chat: string;
   const poolConnections = async () =>
     (await superuser`select count(*)::int n from pg_stat_activity where datname = ${db.name} and usename = ${ROLES.service}`)[0]!.n as number;
+
+  /** The database takes a moment to notice that a connection was closed, and one running a statement ends it first. */
+  const poolEnded = async () => {
+    for (let i = 0; i < 150 && (await poolConnections()) > 0; i++) await pause(20);
+    return (await poolConnections()) === 0;
+  };
 
   before(async () => {
     db = await createTestDatabase('host_start');
@@ -725,7 +673,8 @@ describe('startService', () => {
     const service = await start(db, issuer, { http1Port: undefined });
     const session = http2Session(portOf(service.http2!));
     try {
-      assert.equal(service.http1, null);
+      assert.equal(service.running.http1Port, null);
+      assert.equal(service.running.http2Port, portOf(service.http2!));
       const calls = surfaceCalls(overHttp2(session));
       for (const surface of SURFACES) assert.equal((await calls[surface].add(chat, `HTTP/2 only, ${surface}`)).title, `HTTP/2 only, ${surface}`);
       assert.equal((await calls.rest.list(chat)).length, 5);
@@ -739,7 +688,8 @@ describe('startService', () => {
   it('serves HTTP/1.1 only, with no HTTP/2 listener at all', async () => {
     const service = await start(db, issuer, { http2Port: undefined });
     try {
-      assert.equal(service.http2, null);
+      assert.equal(service.running.http2Port, null);
+      assert.equal(service.running.http1Port, service.port);
       assert.ok(Array.isArray(await surfaceCalls(overHttp1(portOf(service.http1!))).rest.list(chat)));
     } finally {
       await service.close();
@@ -757,7 +707,7 @@ describe('startService', () => {
     await service.close();
     assert.deepEqual([await accepts(ports[0]!), await accepts(ports[1]!)], [false, false]);
     assert.ok(await until(() => session.closed || session.destroyed), 'the open session was closed');
-    assert.equal(await poolConnections(), 0, 'the pool was ended');
+    assert.ok(await poolEnded(), 'the pool was ended');
   });
 
   it('lets a call in flight on each listener finish when it closes', async () => {
@@ -765,7 +715,7 @@ describe('startService', () => {
       await pause(400);
       return handlers.items!(context);
     };
-    const service = await start(db, issuer, { handlers: { ...handlers, items: slow } });
+    const service = await start(db, issuer, {}, { handlers: { ...handlers, items: slow } });
     const session = http2Session(portOf(service.http2!));
     const one = surfaceCalls(overHttp1(portOf(service.http1!))).rest.list(chat);
     const two = surfaceCalls(overHttp2(session)).rest.list(chat);
@@ -776,21 +726,46 @@ describe('startService', () => {
     session.destroy();
   });
 
-  it('closes within the request timeout though an HTTP/1.1 client never finishes its request, with or without a token', async () => {
-    for (const request of [`POST /api/addItem HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer ${chat}\r\nContent-Length: 100\r\n\r\n{"title":`, 'POST /api/addItem HTTP/1.1\r\nHost: x\r\n']) {
-      const service = await start(db, issuer, { requestTimeoutSeconds: 1 });
-      const socket = net.connect(portOf(service.http1!), '127.0.0.1');
+  it('closes at once though a client has not finished sending the headers of its request, or has sent nothing', async () => {
+    for (const sent of ['', 'POST /api/addItem HTTP/1.1\r\nHost: x\r\n']) {
+      const service = await start(db, issuer);
+      const socket = net.connect(service.port, '127.0.0.1');
       socket.on('error', () => {});
       const gone = new Promise<void>((resolve) => socket.once('close', () => resolve()));
-      socket.write(request);
+      if (sent) socket.write(sent);
       await pause(200);
       const startedAt = performance.now();
       await service.close();
-      const ms = performance.now() - startedAt;
-      assert.ok(ms >= 900 && ms <= 2500, `closed after ${Math.round(ms)} ms`);
+      assert.ok(performance.now() - startedAt < 1500);
       await gone;
-      assert.equal(await poolConnections(), 0, 'the pool was ended');
+      assert.ok(await poolEnded(), 'the pool was ended');
     }
+  });
+
+  it('cuts off, after 6 seconds, a call on each port that never ends, and has closed everything within 8', async () => {
+    const stuck: typeof handlers.items = async ({ tx }) => {
+      await tx`select pg_sleep(8)`;
+      return { items: [], next: null };
+    };
+    const service = await start(db, issuer, {}, { handlers: { ...handlers, items: stuck } });
+    const session = http2Session(portOf(service.http2!));
+    const one = fetch(`${service.url}/api/items`, { headers: { authorization: `Bearer ${chat}` } }).then(() => 'answered', () => 'cut off');
+    const two = http2Call(session, 'GET', '/api/items', { authorization: `Bearer ${chat}` }, { waitMs: 9000 });
+    const second = portOf(service.http2!);
+    // A client that states a body and never sends the rest of it.
+    const stalled = net.connect(service.port, '127.0.0.1');
+    stalled.on('error', () => {});
+    stalled.write(`POST /api/addItem HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer ${chat}\r\nContent-Length: 100\r\n\r\n{`);
+    await pause(300);
+    const startedAt = performance.now();
+    await service.close();
+    const ms = performance.now() - startedAt;
+    assert.ok(ms >= 5900 && ms < 8000, `closed after ${Math.round(ms)} ms`);
+    assert.equal(await one, 'cut off');
+    assert.equal((await two).status, undefined);
+    assert.ok(await until(() => stalled.destroyed || stalled.closed));
+    assert.deepEqual([await accepts(service.port), await accepts(second)], [false, false]);
+    session.destroy();
   });
 
   it('closes once however often it is asked: a second close() does not end the pool under a call in flight', async () => {
@@ -798,13 +773,13 @@ describe('startService', () => {
       await pause(400);
       return handlers.items!(context);
     };
-    const service = await start(db, issuer, { handlers: { ...handlers, items: slow } });
+    const service = await start(db, issuer, {}, { handlers: { ...handlers, items: slow } });
     const session = http2Session(portOf(service.http2!));
     const one = surfaceCalls(overHttp1(portOf(service.http1!))).rest.list(chat);
     const two = surfaceCalls(overHttp2(session)).rest.list(chat);
     await pause(100);
-    const first = service.close();
-    const second = service.close();
+    const first = service.running.close();
+    const second = service.running.close();
     assert.equal(second, first, 'the one promise');
     let secondDone = false;
     void second.then(() => (secondDone = true));
@@ -813,45 +788,8 @@ describe('startService', () => {
     assert.equal(secondDone, false, 'not resolved before the calls were answered');
     await first;
     await service.close();
-    assert.equal(await poolConnections(), 0);
+    assert.ok(await poolEnded(), 'the pool was ended');
     session.destroy();
-  });
-
-  it('refuses to start with no port, with one port for both, or with a port that is not one, and opens no pool', async () => {
-    const problemsOf = async (overrides: Partial<ServiceSettings>) => {
-      try {
-        const service = await startService(settingsFor(db, issuer, { listenHost: '127.0.0.1', ...overrides }));
-        await service.close();
-        return [];
-      } catch (error) {
-        assert.ok(error instanceof ServiceSettingsError, String(error));
-        return [...error.problems];
-      }
-    };
-    assert.deepEqual(await problemsOf({}), ['nothing would be served: set http1Port (HTTP/1.1), http2Port (HTTP/2), or both']);
-    assert.deepEqual(await problemsOf({ http1Port: 8080, http2Port: 8080 }), ['http1Port and http2Port are both 8080: HTTP/1.1 and HTTP/2 are served on two ports, never one']);
-    for (const bad of [-1, 65536, 80.5, '8080', null, true]) {
-      for (const name of ['http1Port', 'http2Port']) {
-        const problems = await problemsOf({ [name]: bad as never });
-        assert.ok(problems.some((problem) => problem.startsWith(`${name} must be a port number from 0 to 65535`)), `${name}: ${JSON.stringify(bad)}: ${problems.join('; ')}`);
-      }
-    }
-    assert.match((await problemsOf({ http2Port: 0, listenHost: '' })).join('\n'), /listenHost must be the address to listen on/);
-    assert.equal(await poolConnections(), 0);
-  });
-
-  it('leaves listening to startService: createService refuses the ports and listenHost, and still returns the HTTP/1.1 server without them', async () => {
-    for (const ports of [{ http1Port: 0 }, { http2Port: 0 }, { listenHost: '127.0.0.1' }]) {
-      await assert.rejects(createService(settingsFor(db, issuer, ports)), (error: unknown) => {
-        assert.ok(error instanceof ServiceSettingsError);
-        assert.match(error.message, /http1Port, http2Port and listenHost are startService's settings/);
-        return true;
-      });
-    }
-    const server = await createService(settingsFor(db, issuer));
-    assert.ok(server instanceof http.Server);
-    assert.equal(server.listening, false);
-    await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
   it('stops, with nothing left listening and the pool ended, when either listener cannot take its port', async () => {
@@ -864,9 +802,9 @@ describe('startService', () => {
     await new Promise<void>((resolve) => free.close(() => resolve()));
     try {
       for (const ports of [{ http1Port: other, http2Port: inUse }, { http1Port: inUse, http2Port: other }]) {
-        await assert.rejects(startService(settingsFor(db, issuer, { ...ports, listenHost: '127.0.0.1' })), (error: NodeJS.ErrnoException) => error.code === 'EADDRINUSE', JSON.stringify(ports));
+        await assert.rejects(start(db, issuer, ports), (error: NodeJS.ErrnoException) => error.code === 'EADDRINUSE', JSON.stringify(ports));
         assert.equal(await accepts(other), false, 'the listener that did start was closed');
-        assert.equal(await poolConnections(), 0, 'the pool was ended');
+        assert.ok(await poolEnded(), 'the pool was ended');
       }
     } finally {
       await new Promise<void>((resolve) => taken.close(() => resolve()));

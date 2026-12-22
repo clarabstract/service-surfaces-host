@@ -142,7 +142,8 @@ export function openStreams(server: http2.Http2Server): Map<http2.ServerHttp2Str
 // --- Frames by hand. HPACK as literals without Huffman coding, which every decoder accepts.
 
 const PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n');
-export const FRAME = { DATA: 0, HEADERS: 1, RST_STREAM: 3, SETTINGS: 4, GOAWAY: 7, WINDOW_UPDATE: 8 } as const;
+export const FRAME = { DATA: 0, HEADERS: 1, RST_STREAM: 3, SETTINGS: 4, PING: 6, GOAWAY: 7, WINDOW_UPDATE: 8 } as const;
+const CONTINUATION = 9;
 const END_STREAM = 0x1;
 const ACK = 0x1;
 const END_HEADERS = 0x4;
@@ -179,7 +180,11 @@ export interface RawSession {
   goaway: number | null;
   closed: boolean;
   /** Opens a stream with a HEADERS frame; `end` sets END_STREAM. */
-  open(streamId: number, method: string, path: string, headers?: Record<string, string>, end?: boolean): void;
+  open(streamId: number, method: string, path: string, headers?: Record<string, string> | [string, string][], end?: boolean): void;
+  /** Opens a stream with a CONNECT, which has no path. */
+  connect(streamId: number, authority: string): void;
+  reset(streamId: number): void;
+  ping(): void;
   /** Writes `total` bytes of DATA on a stream in 16 KiB frames, as fast as the socket takes them, whatever the server says. Resolves to the bytes written before the connection closed. */
   flood(streamId: number, total: number): Promise<number>;
   /** The body the server sent on a stream so far. */
@@ -187,10 +192,18 @@ export interface RawSession {
   close(): void;
 }
 
-/** Connects, sends the preface and an empty SETTINGS, acks the server's, and records every frame the server sends. */
-export function rawSession(port: number): Promise<RawSession> {
+/** Connects, sends the preface and an empty SETTINGS, acks the server's (unless told not to), and records every frame the server sends. */
+export function rawSession(port: number, options: { acknowledge?: boolean } = {}): Promise<RawSession> {
   return new Promise((resolve, reject) => {
     const socket = net.connect(port, '127.0.0.1');
+    // A header block larger than one frame goes on in CONTINUATION frames.
+    const send = (streamId: number, fields: [string, string][], end: boolean) => {
+      const block = Buffer.concat(fields.map(([name, value]) => Buffer.concat([Buffer.from([0]), hpackString(name), hpackString(value)])));
+      for (let at = 0; at < block.length; at += 16 * 1024) {
+        const last = at + 16 * 1024 >= block.length ? END_HEADERS : 0;
+        socket.write(frame(at === 0 ? FRAME.HEADERS : CONTINUATION, last | (end && at === 0 ? END_STREAM : 0), streamId, block.subarray(at, at + 16 * 1024)));
+      }
+    };
     const session: RawSession = {
       socket,
       received: new Map(),
@@ -198,9 +211,15 @@ export function rawSession(port: number): Promise<RawSession> {
       goaway: null,
       closed: false,
       open(streamId, method, path, headers = {}, end = false) {
-        const fields = Object.entries({ ':method': method, ':scheme': 'http', ':path': path, ':authority': '127.0.0.1', ...headers });
-        const block = Buffer.concat(fields.map(([name, value]) => Buffer.concat([Buffer.from([0]), hpackString(name), hpackString(value)])));
-        socket.write(frame(FRAME.HEADERS, END_HEADERS | (end ? END_STREAM : 0), streamId, block));
+        const fields = [[':method', method], [':scheme', 'http'], [':path', path], [':authority', '127.0.0.1'], ...(Array.isArray(headers) ? headers : Object.entries(headers))];
+        send(streamId, fields as [string, string][], end);
+      },
+      connect: (streamId, authority) => send(streamId, [[':method', 'CONNECT'], [':authority', authority]], false),
+      reset(streamId) {
+        socket.write(frame(FRAME.RST_STREAM, 0, streamId, Buffer.from([0, 0, 0, 8])));
+      },
+      ping() {
+        if (!socket.destroyed) socket.write(frame(FRAME.PING, 0, 0, Buffer.alloc(8)));
       },
       async flood(streamId, total) {
         const data = frame(FRAME.DATA, 0, streamId, Buffer.alloc(16 * 1024, 'a'));
@@ -235,7 +254,7 @@ export function rawSession(port: number): Promise<RawSession> {
         buffered = buffered.subarray(9 + length);
         if (!session.received.has(type)) session.received.set(type, []);
         session.received.get(type)!.push([streamId, payload]);
-        if (type === FRAME.SETTINGS && !(flags & ACK)) socket.write(frame(FRAME.SETTINGS, ACK, 0));
+        if (type === FRAME.SETTINGS && !(flags & ACK) && options.acknowledge !== false) socket.write(frame(FRAME.SETTINGS, ACK, 0));
         if (type === FRAME.RST_STREAM) session.resets.set(streamId, payload.readUInt32BE(0));
         if (type === FRAME.GOAWAY) session.goaway = payload.readUInt32BE(4);
       }

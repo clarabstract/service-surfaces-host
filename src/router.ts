@@ -1,18 +1,24 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { MASKED_MESSAGE, errorDetails, type Logger } from 'graphql-command-runner';
-import { callerOrRefusal, type Authenticate } from 'jwt-tenant-auth';
+import type { Http2ServerResponse } from 'node:http2';
+import { constants } from 'node:http2';
+import type { Surface } from 'graphql-command-runner';
+import { callerOrRefusal, type FailureLogger, type TokenCheck } from 'jwt-tenant-auth';
 import { answerAndClose, hasBody, headersOf, requestPath, takeRequestInTurn } from 'node-http-refusal';
+import { fixedCode, requestFailure } from './failure-record.ts';
 import type { LoginDiscovery } from './login-discovery.ts';
 
-type Handle = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+/** A request listener, for both `request` and `checkContinue`, of either protocol's server. */
+export type Route = (req: IncomingMessage, res: ServerResponse) => void;
 
 /**
  * A surface as the router sees it, in the shape each surface gives: the one
  * `path` it answers, or a `pathPrefix` (ending with `/`) for every path under
- * it, and its handler. A surface mounted by prefix checks the token before
- * telling those paths apart, so a caller without one can't learn which exist.
+ * it, and its handler.
  */
-export type Mount = { readonly path: string; readonly handle: Handle } | { readonly pathPrefix: string; readonly handle: Handle };
+export type Mount = { readonly surface: Surface; readonly handle: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> } & (
+  | { readonly path: string }
+  | { readonly pathPrefix: string }
+);
 
 const pathOf = (mount: Mount): string => ('pathPrefix' in mount ? mount.pathPrefix : mount.path);
 
@@ -35,98 +41,97 @@ function overlaps(mounts: readonly Mount[], discovery: LoginDiscovery | null): s
 }
 
 const JSON_TYPE = { 'content-type': 'application/json' };
-const INTERNAL_BODY = JSON.stringify({ message: MASKED_MESSAGE });
+const bodyOf = (message: string): string => JSON.stringify({ message });
+const INTERNAL_BODY = bodyOf('Unexpected error.');
+const REFUSAL_STATUS = { unauthenticated: 401, badInput: 400, tenantNotNamed: 400, notAllowed: 403 } as const;
+/** The most bytes a refusal's body may hold: what a stranger's request can make the service send. */
+const MAX_REFUSAL_BODY_BYTES = 1024;
 
-/** Answers a generic 500 if nothing has been sent yet, or drops the connection if something has. */
-function failed(req: IncomingMessage, res: ServerResponse, error: unknown, logger: Logger): void {
-  logger.error('request failed outside an operation', {
-    method: req.method,
-    path: requestPath(req.url),
-    error: errorDetails(error),
-  });
-  if (res.headersSent || res.writableEnded) {
-    res.destroy();
-    return;
-  }
-  try {
-    answerAndClose(req, res, 500, JSON_TYPE, INTERNAL_BODY);
-  } catch {
-    res.destroy();
-  }
-}
-
-const REFUSAL_STATUS = { unauthenticated: 401, badInput: 400, notAllowed: 403 } as const;
-
-/**
- * A request no surface serves. Without a valid token it gets the token
- * check's refusal, the same whatever it names; with one, a 404 (or `found`,
- * for a path that exists but not for this method).
- */
-async function refuseOrNotFound(
-  req: IncomingMessage,
-  res: ServerResponse,
-  authenticate: Authenticate,
-  logger: Logger,
-  found?: { status: number; headers: Record<string, string> },
-): Promise<void> {
-  // A token whose issuer keys can't be fetched (anyone can forge one) is logged at warn, at most once per 30 s.
-  const result = await callerOrRefusal(() => authenticate(headersOf(req)), logger, { method: req.method, path: requestPath(req.url) });
-  if (result.ok) answerAndClose(req, res, found?.status ?? 404, found?.headers);
-  else if (result.outcome === 'internal') answerAndClose(req, res, 500, JSON_TYPE, INTERNAL_BODY);
-  else {
-    const status = REFUSAL_STATUS[result.outcome];
-    answerAndClose(req, res, status, { ...JSON_TYPE, ...(status === 401 ? { 'www-authenticate': 'Bearer' } : {}) }, JSON.stringify({ message: result.message }));
-  }
+/** Ends a request that came once the service was closing, unanswered. Over HTTP/2 the client is told it may try elsewhere. */
+function turnAway(req: IncomingMessage, res: ServerResponse): void {
+  if (req.httpVersionMajor === 2) (res as unknown as Http2ServerResponse).stream.close(constants.NGHTTP2_REFUSED_STREAM);
+  else req.socket.destroy();
 }
 
 /**
- * The request listener, for both `request` and `checkContinue`. It only
- * routes: the login discovery document (GET or HEAD, the one thing served
- * without a token), each switched-on surface by its exact path or prefix, and for
- * anything else the token check's refusal, or a 404 with a valid token. It
- * reads no body, sends no `100 Continue` (a surface does, once it has
- * checked the token) and takes each request on a connection in turn, none
- * after a refusal.
+ * The request listener. It only routes: the login discovery document (GET or
+ * HEAD, the one thing served without a token), each surface by its exact path
+ * or prefix, and for anything else the token check's refusal, or a 404 for a
+ * caller. It reads no body, sends no `100 Continue` (a surface does, once it
+ * has checked the token) and takes each request on an HTTP/1.1 connection in
+ * turn, none after a refusal.
  */
-export function createRouter(options: { mounts: readonly Mount[]; discovery: LoginDiscovery | null; authenticate: Authenticate; logger: Logger }) {
-  const { discovery, authenticate, logger } = options;
-  const problems = overlaps(options.mounts, discovery);
+export function createRouter(options: {
+  readonly mounts: readonly Mount[];
+  readonly discovery: LoginDiscovery | null;
+  readonly tokenCheck: Pick<TokenCheck, 'authenticate'>;
+  readonly logger: FailureLogger;
+  /** Whether the service is closing, and so takes no more calls. */
+  readonly closing?: () => boolean;
+}): Route {
+  const { mounts, discovery, tokenCheck, logger, closing = () => false } = options;
+  const problems = overlaps(mounts, discovery);
   if (problems.length) throw new TypeError(`The router can't route these surfaces: ${problems.join('; ')}`);
-  // No two mounts claim one path, so the first that claims it is the only one.
-  const mountFor = (path: string) => options.mounts.find((mount) => claims(mount, path));
 
-  function dispatch(req: IncomingMessage, res: ServerResponse): void | Promise<void> {
-    const path = requestPath(req.url);
-    if (path !== null && discovery && path === discovery.path) {
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        return refuseOrNotFound(req, res, authenticate, logger, { status: 405, headers: { allow: 'GET, HEAD' } });
-      }
-      // The router never reads a body: close rather than drain it. An HTTP/2 request can carry one that no header
-      // states, and there closing ends only a stream that is still open.
-      if (hasBody(req) || req.httpVersionMajor === 2) {
-        answerAndClose(req, res, 200, JSON_TYPE, discovery.body);
-        return;
-      }
-      res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(discovery.body)) });
-      res.end(req.method === 'HEAD' ? undefined : discovery.body);
-      return;
+  /** Answers a generic 500 if nothing has been sent yet, or cuts the answer off if something has. */
+  function failed(req: IncomingMessage, res: ServerResponse, surface: Surface | null, error: unknown): void {
+    logger.error('a request failed outside any operation', { ...requestFailure(surface, error) });
+    try {
+      // It destroys the response itself when an answer has been started.
+      answerAndClose(req, res, 500, JSON_TYPE, INTERNAL_BODY);
+    } catch {
+      res.destroy();
     }
-    const mount = path === null ? undefined : mountFor(path);
-    if (!mount) return refuseOrNotFound(req, res, authenticate, logger);
-    return mount.handle(req, res);
   }
 
-  return function route(req: IncomingMessage, res: ServerResponse): void {
-    // Unheard stream errors would crash the process.
-    req.on('error', (error) => logger.warn('request stream failed', { error: errorDetails(error) }));
-    res.on('error', (error) => logger.warn('response stream failed', { error: errorDetails(error) }));
+  /** A request nothing serves: the same refusal whatever it names, and a 404 for a caller. */
+  async function refuseOrNotFound(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const result = await callerOrRefusal(() => tokenCheck.authenticate(headersOf(req)), logger);
+    if (result.ok) return answerAndClose(req, res, 404);
+    if (result.outcome === 'internal') return answerAndClose(req, res, 500, JSON_TYPE, INTERNAL_BODY);
+    const status = REFUSAL_STATUS[result.outcome];
+    const body = bodyOf(result.message);
+    answerAndClose(
+      req,
+      res,
+      status,
+      { ...JSON_TYPE, ...(status === 401 ? { 'www-authenticate': 'Bearer' } : {}) },
+      Buffer.byteLength(body) <= MAX_REFUSAL_BODY_BYTES ? body : bodyOf('A valid bearer token is required.'),
+    );
+  }
+
+  function serveDiscovery(req: IncomingMessage, res: ServerResponse, { body }: LoginDiscovery): void {
+    // The host never reads a body: it closes rather than drain one. An HTTP/2 request can carry one that no header
+    // states, and there closing ends only a stream that is still open.
+    if (hasBody(req) || req.httpVersionMajor === 2) return answerAndClose(req, res, 200, JSON_TYPE, body);
+    res.writeHead(200, { ...JSON_TYPE, 'content-length': String(Buffer.byteLength(body)) });
+    res.end(req.method === 'HEAD' ? undefined : body);
+  }
+
+  return function route(req, res) {
+    // Unheard stream errors would reach the process. A client that goes away is no fault of the service.
+    const streamFailed = (error: unknown) => {
+      const code = fixedCode(error);
+      if (code !== 'ECONNRESET' && code !== 'EPIPE') logger.warn('a request ended in an error on its connection', { code });
+    };
+    req.on('error', streamFailed);
+    res.on('error', streamFailed);
+
+    const path = requestPath(req.url);
+    // No two mounts claim one path, so the first that claims it is the only one.
+    const mount = path === null ? undefined : mounts.find((m) => claims(m, path));
+    const dispatch = (): void | Promise<void> => {
+      if (closing()) return turnAway(req, res);
+      if (mount) return mount.handle(req, res);
+      if (discovery && path === discovery.path && (req.method === 'GET' || req.method === 'HEAD')) return serveDiscovery(req, res, discovery);
+      return refuseOrNotFound(req, res);
+    };
+    const surface = mount?.surface ?? null;
     try {
-      const handled = takeRequestInTurn(req, res, () => dispatch(req, res));
-      if (handled && typeof (handled as Promise<void>).then === 'function') {
-        (handled as Promise<void>).then(undefined, (error: unknown) => failed(req, res, error, logger));
-      }
+      const handled = takeRequestInTurn(req, res, dispatch);
+      if (handled) handled.then(undefined, (error: unknown) => failed(req, res, surface, error));
     } catch (error) {
-      failed(req, res, error, logger);
+      failed(req, res, surface, error);
     }
   };
 }
