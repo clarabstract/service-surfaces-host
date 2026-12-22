@@ -373,11 +373,11 @@ export interface RequestFailureRecord {
  *   seconds below. One that starts while another call on the
  *   connection is open has no deadline of its own, but its size and
  *   the connection's calls and memory are bounded.
- * - On HTTP/2, a call without a valid token ends as soon as its answer
- *   is written, without waiting for the rest of the request. When the
- *   client doesn't take the answer, the call is reset 5 seconds after
- *   the token was refused. The login discovery document is held to
- *   the same.
+ * - On HTTP/2, a call without a valid token ends as soon as its
+ *   answer is written, without waiting for the rest of the request.
+ *   When the client doesn't take the answer, the call is reset 5
+ *   seconds after the token was refused. The login discovery document
+ *   is held to the same.
  * - On HTTP/2, one over a limit has its call reset, and the
  *   connection's other calls go on. One connection has at most 100
  *   calls open, and one more is refused in a way that says it can be
