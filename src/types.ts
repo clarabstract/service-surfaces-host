@@ -384,9 +384,9 @@ export interface RequestFailureRecord {
  *   retried. A call still open 60 seconds after
  *   `requestTimeoutSeconds` have passed since it began is reset,
  *   whatever it is waiting for; its operation may still commit. A
- *   connection closes after 30 seconds with no call open, or a second
- *   later if a header block was begun on it and not finished, or the
- *   client doesn't close its side. One whose
+ *   connection closes after 30 seconds with no call open. If a header
+ *   block was begun on it and not finished, or its client hasn't
+ *   closed its side, the service closes it a second later. One whose
  *   client resets more than 1000 calls in a burst, or then more than
  *   33 a second, is closed.
  *
