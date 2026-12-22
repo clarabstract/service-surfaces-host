@@ -164,6 +164,27 @@ describe('the HTTP/2 port', { concurrency: true }, () => {
     assert.ok(await until(() => raw.closed, 2500));
   });
 
+  it('ends the connection of a client that never closes its side, when idle and when cut off', async () => {
+    const connections = (listener: Listener) => new Promise<number>((resolve) => listener.server.getConnections((_, count) => resolve(count)));
+    const using = async (idleSessionMs: number) => {
+      const { port, listener } = await opening({ idleSessionMs });
+      const raws = await Promise.all([rawSession(port, { keepOpen: true }), rawSession(port, { keepOpen: true })]);
+      for (const raw of raws) raw.open(1, 'GET', '/', {}, true);
+      assert.ok(await until(() => raws.every((raw) => raw.body(1).length > 0)));
+      raws[1]!.dangle(3);
+      return listener;
+    };
+    const idle = await using(300);
+    await pause(1800);
+    assert.equal(await connections(idle), 0, 'idle');
+    const cut = await using(30_000);
+    const stopped = cut.stop();
+    await pause(200);
+    assert.equal(await connections(cut), 2, 'told goodbye, and waited for');
+    cut.cut();
+    assert.equal(await Promise.race([stopped.then(() => 'stopped'), pause(1000)]), 'stopped');
+  });
+
   it('keeps a connection with a call open, and resets that call once the grace has passed', async () => {
     const { port, logger } = await opening({ requestTimeoutMs: 300, callGraceMs: 700, idleSessionMs: 200 });
     const client = http2Session(port);

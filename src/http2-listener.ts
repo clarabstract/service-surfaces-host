@@ -1,4 +1,5 @@
 import http2 from 'node:http2';
+import type net from 'node:net';
 import type { FailureLogger } from 'jwt-tenant-auth';
 import { fixedCode } from './failure-record.ts';
 import { HEADERS_TIMEOUT_MS, MAX_HEADER_BYTES } from './http1-listener.ts';
@@ -66,8 +67,11 @@ export function createHttp2Listener(
   const { requestTimeoutMs, logger, idleSessionMs = IDLE_SESSION_MS, callGraceMs = CALL_GRACE_MS, tokenlessAnswerMs = TOKENLESS_ANSWER_MS } = options;
   const headersTimeoutMs = Math.min(options.headersTimeoutMs ?? HEADERS_TIMEOUT_MS, requestTimeoutMs);
   const server = http2.createServer(HTTP2_SERVER_OPTIONS);
-  /** Every open session, with its open streams and the timer that runs while it has none. */
-  const sessions = new Map<http2.ServerHttp2Session, { readonly streams: Set<http2.ServerHttp2Stream>; timer: NodeJS.Timeout | undefined }>();
+  /** Every session whose connection is open, with its connection, its open streams and the timer that runs while it has none. */
+  const sessions = new Map<
+    http2.ServerHttp2Session,
+    { readonly socket: net.Socket; readonly streams: Set<http2.ServerHttp2Stream>; timer: NodeJS.Timeout | undefined }
+  >();
   let stopping: Promise<void> | undefined;
 
   /** Resets a call, and lets go of what Node holds of its body: Node keeps a stream whose paused request has some left. */
@@ -90,10 +94,23 @@ export function createHttp2Listener(
   };
   const refused = (code: string) => logger.warn('ended an HTTP/2 call that was over a limit', { code });
 
+  /**
+   * Ends a session and its connection now. Node, once it has said goodbye, only waits for the client to close its side,
+   * and destroying the session then does nothing. The session's own `socket` won't be destroyed, hence the real one.
+   */
+  const end = (session: http2.ServerHttp2Session, socket: net.Socket) => {
+    session.destroy();
+    socket.destroy();
+  };
+
+  // Node makes the session, and says so, while it handles this same event.
+  let connecting: net.Socket;
+  server.prependListener('connection', (socket: net.Socket) => (connecting = socket));
   server.on('session', (session) => {
+    const socket = connecting;
     const streams = new Set<http2.ServerHttp2Stream>();
     // Until its first header block is whole, a session has only this long.
-    sessions.set(session, { streams, timer: setTimeout(() => session.destroy(), headersTimeoutMs) });
+    sessions.set(session, { socket, streams, timer: setTimeout(() => end(session, socket), headersTimeoutMs) });
     session.once('close', () => {
       clearTimeout(sessions.get(session)?.timer);
       sessions.delete(session);
@@ -129,11 +146,12 @@ export function createHttp2Listener(
       open.streams.delete(stream);
       if (open.streams.size > 0 || !sessions.has(session!)) return;
       clearTimeout(open.timer);
-      // Closing says goodbye first, and with no call open ends the session at once. But it waits for a header block that
-      // was begun and never finished, which Node tells nobody about; so a second later the session is ended regardless.
+      // Closing says goodbye, and with no call open the connection normally ends at once. But Node waits for a header
+      // block that was begun and never finished, and for a client that doesn't close its side; so a second later it is
+      // ended regardless.
       open.timer = setTimeout(() => {
         session!.close();
-        open.timer = setTimeout(() => session!.destroy(), 1000);
+        open.timer = setTimeout(() => end(session!, open.socket), 1000);
       }, idleSessionMs);
     });
   });
@@ -177,7 +195,7 @@ export function createHttp2Listener(
       return stopping;
     },
     cut() {
-      for (const session of sessions.keys()) session.destroy();
+      for (const [session, { socket }] of sessions) end(session, socket);
     },
   };
 }

@@ -195,9 +195,10 @@ export interface RawSession {
 }
 
 /** Connects, sends the preface and an empty SETTINGS, acks the server's (unless told not to), and records every frame the server sends. */
-export function rawSession(port: number, options: { acknowledge?: boolean; window?: number } = {}): Promise<RawSession> {
+export function rawSession(port: number, options: { acknowledge?: boolean; window?: number; keepOpen?: boolean } = {}): Promise<RawSession> {
   return new Promise((resolve, reject) => {
-    const socket = net.connect(port, '127.0.0.1');
+    // With `keepOpen` it doesn't close its side when the server closes the other.
+    const socket = net.connect({ port, host: '127.0.0.1', allowHalfOpen: options.keepOpen === true });
     // A header block larger than one frame goes on in CONTINUATION frames.
     const send = (streamId: number, fields: [string, string][], end: boolean) => {
       const block = Buffer.concat(fields.map(([name, value]) => Buffer.concat([Buffer.from([0]), hpackString(name), hpackString(value)])));
