@@ -23,6 +23,8 @@ type Book @spec(path: "entities.book") {
 }
 
 type Query {
+  """A shelf, so that one result holds it in full, as its label needs."""
+  shelf: Shelf! @allow(roles: [MEMBER])
   """A book whose handler returns each link as the whole shelf, or as the bare ID of the shelf."""
   book(wholeShelves: Boolean!): Book! @allow(roles: [MEMBER])
 }

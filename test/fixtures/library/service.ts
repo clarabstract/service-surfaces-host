@@ -21,6 +21,8 @@ const book: Handler<{ wholeShelves: boolean }> = ({ args }) => {
   return { id: BOOK_ID, title: 'Dune', shelf: shelf(SHELF_IDS[0]), alsoOn: SHELF_IDS.map(shelf) };
 };
 
+const shelf: Handler = () => ({ id: SHELF_IDS[0], name: 'Hall' });
+
 /** Connect needs a generated descriptor, which this fixture doesn't have. */
 export const service: HostedService = {
   name: SERVICE_NAME,
@@ -28,5 +30,5 @@ export const service: HostedService = {
   entitySpecs: [read('entities', 'shelf.yaml'), read('entities', 'book.yaml')],
   documents: { 'book-v1': 'query Book($whole: Boolean!) { book(wholeShelves: $whole) { id title shelf { id } alsoOn { id } } }' },
   surfaces: { connect: false },
-  handlers: { book },
+  handlers: { book, shelf },
 };

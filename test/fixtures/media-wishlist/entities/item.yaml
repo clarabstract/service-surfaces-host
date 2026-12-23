@@ -14,6 +14,7 @@ identity:
   referred-to-as: >
     By title: "Dune (2021)", "Shogun (2024) S01".
   serves: [media-wishlist:requirements.dedupe.unique-name]
+label: "{properties.title}"
 properties:
   title:
     meaning: >
