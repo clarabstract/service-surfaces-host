@@ -1,0 +1,484 @@
+{
+  "version": 1,
+  "reviewer": "clara",
+  "skill": "spec-component",
+  "scope": "service-surfaces-host",
+  "rated": "2026-12-22",
+  "items": {
+    "BadInputError": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Plain re-export of the runner's BadInputError with the reason stated: one dependency and one shared class identity"
+        },
+        "impact": {
+          "value": "low",
+          "why": "Adding or dropping a re-export is cheap and the runner contract defines the behaviour"
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "Package layout is general architecture, a specialty, but the choice is trivial"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "newId": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Plain re-export of the runner's newId with the reason stated: one dependency and one shared class identity"
+        },
+        "impact": {
+          "value": "low",
+          "why": "Adding or dropping a re-export is cheap and the runner contract defines the behaviour"
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "Package layout is general architecture, a specialty, but the choice is trivial"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "IDEMPOTENCY_KEY_TABLE_SQL": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Plain re-export of the runner's key table SQL with the reason stated: one dependency and one shared class identity"
+        },
+        "impact": {
+          "value": "low",
+          "why": "Adding or dropping a re-export is cheap and the runner contract defines the behaviour"
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "Package layout is general architecture, a specialty, but the choice is trivial"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "ServiceDefinitionError": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Plain re-export of the runner's ServiceDefinitionError class, which startService and describeDeployment pass on unchanged"
+        },
+        "impact": {
+          "value": "low",
+          "why": "Adding or dropping a re-export is cheap and the runner contract defines the behaviour"
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "Package layout is general architecture, a specialty, but the choice is trivial"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "StartupCheckError": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Plain re-export of the runner's StartupCheckError class, which startService and describeDeployment pass on unchanged"
+        },
+        "impact": {
+          "value": "low",
+          "why": "Adding or dropping a re-export is cheap and the runner contract defines the behaviour"
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "Package layout is general architecture, a specialty, but the choice is trivial"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "Handler": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Plain re-export of the runner's Handler type with the reason stated: one dependency and one shared class identity"
+        },
+        "impact": {
+          "value": "low",
+          "why": "Adding or dropping a re-export is cheap and the runner contract defines the behaviour"
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "Package layout is general architecture, a specialty, but the choice is trivial"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "HandlerContext": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Plain re-export of the runner's HandlerContext type with the reason stated: one dependency and one shared class identity"
+        },
+        "impact": {
+          "value": "low",
+          "why": "Adding or dropping a re-export is cheap and the runner contract defines the behaviour"
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "Package layout is general architecture, a specialty, but the choice is trivial"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "HostedServiceDefinition": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "medium",
+          "why": "document_refused now matches the runner, but a buf descriptor and a document list are author work beyond schema, specs and handlers"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "Author-facing shape every service writes; additive changes are easy, removing a required field is not"
+        },
+        "leverage": {
+          "value": "high",
+          "why": "What an author writes, and that GraphQL serves nothing in production without documents, is functionality and author usability"
+        }
+      },
+      "specialist": null,
+      "level": "review",
+      "route": "reviewer",
+      "step": 3
+    },
+    "HostedService": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Handlers map mirrors the runner's; the export-only module advice follows from describing without starting"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "Every service module is shaped by it, but the shape is the runner's plus one field"
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "Module layout is architecture, a specialty, but the content is settled by the runner contract"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "ServiceSettings": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist approved it with X1, X3 and Y5; the text now states those conditions and adds nothing past them"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "The decided conditions are stated plainly; the pool cap and default limits were in the item the specialist approved"
+        },
+        "impact": {
+          "value": "high",
+          "why": "Holds the database and issuer trust settings and the TLS rule; a wrong rule weakens the wall or the token check"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The security specialist decides alone and its decision covers the whole item, so this review adds little"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "settingsFromEnvironment": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist approved it as written, production by default included"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Variable table, required set and PORT fallback are stated in full and agree with SettingDescription"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "Every start file and deployment depends on the variable names, but they are cheap to extend"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The security specialist decides alone and its decision covers the whole item, so this review adds little"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "SettingDescription": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist approved the secret flag as written"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Only the two database URLs hold credentials, and the flag says so"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "A setting wrongly marked not secret would land outside the secret store"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The security specialist decides alone and its decision covers the whole item, so this review adds little"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "DeploymentDescription": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "Origin own: the agent decided it alone"
+        },
+        "uncertainty": {
+          "value": "medium",
+          "why": "Port mode is now covered, but migrations are left to the setup with no field saying where they are, against one run from code"
+        },
+        "impact": {
+          "value": "high",
+          "why": "The cross-process contract the public setup builds on; a missing field means finding or copying values by hand"
+        },
+        "leverage": {
+          "value": "high",
+          "why": "Whether one deploy run works without hand copying is functionality, and the split is general architecture"
+        }
+      },
+      "specialist": null,
+      "level": "review",
+      "route": "reviewer",
+      "step": 3
+    },
+    "describeDeployment": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist approved it as written, against H3"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Reads nothing and runs nothing, matching the condition on describing without credentials"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "The setup calls it once per run; the signature is small and easy to adjust"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The security specialist decides alone and its decision covers the whole item, so this review adds little"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "ConfigurationProblem": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist approved it as written"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "A plain name and message pair that never repeats the value"
+        },
+        "impact": {
+          "value": "low",
+          "why": "Error detail shape is easy to change"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The security specialist decides alone and its decision covers the whole item, so this review adds little"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "ServiceConfigurationError": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist approved it as written"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Safe-to-log message and the boundary with the runner errors are stated and match the callee contracts"
+        },
+        "impact": {
+          "value": "low",
+          "why": "An error class is easy to extend"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The security specialist decides alone and its decision covers the whole item, so this review adds little"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "startService": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist approved it with X2; the process-error handling now in the text is that condition and no more"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Start order matches H1 and the X2 handling says when it is installed, what it logs and how it exits"
+        },
+        "impact": {
+          "value": "high",
+          "why": "The start order is what keeps an unchecked database from being served; every service starts through it"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The security specialist decides alone and its decision covers the whole item, so this review adds little"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "RequestFailureRecord": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist approved it with X2; the processError field is that condition"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Reuses the runner failure form, holds no request data or messages, and adds one flag the condition asks for"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "A leak here would put tokens or stored values in the log"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The security specialist decides alone and its decision covers the whole item, so this review adds little"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "RunningService": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "Security specialist approved it with X1, X2 and Y1 to Y4, routing included; the text adds the conditions and nothing past them"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "The specialist chose the limits and timeouts; routing, refusals and log cleaning are stated without hedging"
+        },
+        "impact": {
+          "value": "high",
+          "why": "Public wire behaviour every client and surface builds on: paths, refusals, limits and the discovery document"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The security specialist decides alone and its decision covers the whole item, so this review adds little"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    }
+  }
+}

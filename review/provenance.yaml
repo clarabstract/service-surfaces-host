@@ -1,0 +1,151 @@
+# Where each export of the contract came from. See spec-component's
+# SKILL.md, "Provenance record".
+BadInputError:
+  origin: own
+newId:
+  origin: own
+IDEMPOTENCY_KEY_TABLE_SQL:
+  origin: own
+ServiceDefinitionError:
+  origin: own
+StartupCheckError:
+  origin: own
+Handler:
+  origin: own
+HandlerContext:
+  origin: own
+HostedServiceDefinition:
+  origin: own
+HostedService:
+  origin: own
+ServiceSettings:
+  origin: specialist
+  specialist: security
+  decision: approved with conditions X1 (body limit after decompression), X3 (plain HTTP ports need a TLS front end), Y5 (parse each database URL once; one sslmode, one host, only sslmode, channel_binding and application_name), Z1 (one service per origin)
+  why: verify-full with a loopback exception is right once the check and the driver read the same parsed URL
+  checked:
+    - spec/api.draft.d.ts
+    - spec/conventions/security-conditions.md
+    - review/findings.yaml
+  date: 2026-12-22
+settingsFromEnvironment:
+  origin: specialist
+  specialist: security
+  decision: approved
+  why: reads only the listed names, takes no mode from the environment, names variables without values
+  checked:
+    - spec/api.draft.d.ts
+    - spec/conventions/security-conditions.md
+    - review/findings.yaml
+  date: 2026-12-22
+SettingDescription:
+  origin: specialist
+  specialist: security
+  decision: approved
+  why: the two database URLs are marked secret and nothing else holds a credential
+  checked:
+    - spec/api.draft.d.ts
+    - spec/conventions/security-conditions.md
+    - review/findings.yaml
+  date: 2026-12-22
+DeploymentDescription:
+  origin: own
+describeDeployment:
+  origin: specialist
+  specialist: security
+  decision: approved
+  why: reads nothing, runs nothing and holds no setting's value (H3)
+  checked:
+    - spec/api.draft.d.ts
+    - spec/conventions/security-conditions.md
+    - review/findings.yaml
+  date: 2026-12-22
+ConfigurationProblem:
+  origin: specialist
+  specialist: security
+  decision: approved
+  why: never repeats a value, so it is safe to log
+  checked:
+    - spec/api.draft.d.ts
+    - spec/conventions/security-conditions.md
+    - review/findings.yaml
+  date: 2026-12-22
+ServiceConfigurationError:
+  origin: specialist
+  specialist: security
+  decision: approved
+  why: never repeats a value, so it is safe to log
+  checked:
+    - spec/api.draft.d.ts
+    - spec/conventions/security-conditions.md
+    - review/findings.yaml
+  date: 2026-12-22
+startService:
+  origin: specialist
+  specialist: security
+  decision: approved with condition X2 (handle uncaughtException and unhandledRejection while serving, then close and exit 1)
+  why: ports stay closed until the wall check passes on a connection used for nothing else (H1); X2 was its only gap
+  checked:
+    - spec/api.draft.d.ts
+    - spec/conventions/security-conditions.md
+    - review/findings.yaml
+  date: 2026-12-22
+RequestFailureRecord:
+  origin: specialist
+  specialist: security
+  decision: approved with condition X2 (a processError field, true only for an error that escaped everything)
+  why: holds no request data and no error message, only the runner's form of the error
+  checked:
+    - spec/api.draft.d.ts
+    - spec/conventions/security-conditions.md
+    - review/findings.yaml
+  date: 2026-12-22
+RunningService:
+  origin: specialist
+  specialist: security
+  decision: approved with conditions X1, X2, Y1 (clean lines through the logger, drop notices, strip database URLs), Y2 (HTTP/2 decoded header cap and 10 s header deadline), Y3 (no-token refusal body at most 1 KiB everywhere), Y4 (nothing on loopback issues a token)
+  why: routing as sent with a token check first and the discovery document from settings only hold; the conditions close the logging, HTTP/2 header and egress gaps
+  checked:
+    - spec/api.draft.d.ts
+    - spec/conventions/security-conditions.md
+    - review/findings.yaml
+  date: 2026-12-22
+finding:body-limit-ignores-decompression:
+  origin: specialist
+  specialist: security
+  decision: upheld; the limit holds as sent and again after decompression, stopping decompression at the limit, or compressed bodies are refused after the token check (X1)
+  why: Connect and gRPC bodies can expand far past the limit in memory
+  checked:
+    - spec/api.draft.d.ts
+    - review/findings.yaml
+  date: 2026-12-22
+  of: QM1aWpyBIudYUWbT
+finding:stray-failure-outside-request-unsaid:
+  origin: specialist
+  specialist: security
+  decision: upheld; while serving the host handles uncaughtException and unhandledRejection, logs a RequestFailureRecord with processError true, closes and exits 1 (X2)
+  why: Node's default prints the error whole, which can log stored values, and ends the process
+  checked:
+    - spec/api.draft.d.ts
+    - review/findings.yaml
+  date: 2026-12-22
+  of: 1G98ru9fzO_Xc5b9
+finding:plaintext-ports-unsaid:
+  origin: specialist
+  specialist: security
+  decision: upheld; say both ports speak plain HTTP and production needs a TLS front end that is the only way in (X3)
+  why: bearer tokens cross the hop to the container unencrypted
+  checked:
+    - spec/api.draft.d.ts
+    - review/findings.yaml
+  date: 2026-12-22
+  of: lzt22Tt-6S3Gjn1Y
+finding:audience-origin-form-unsaid:
+  origin: specialist
+  specialist: security
+  decision: upheld as the draft words it (origin of publicAddress plus /mcp, exactly), with Z1, one service per origin
+  why: a mismatch fails closed, while two services on one origin would accept each other's tokens
+  checked:
+    - spec/api.draft.d.ts
+  date: 2026-12-22
+  of: I6jkDTlVHVxqi-n8
