@@ -1,0 +1,100 @@
+format: https://github.com/clarabstract/solution-planner/blob/v0.3/references/solution-spec-format.md
+solution: framework-runtime
+
+components:
+  service-surfaces-host:
+    kind: library
+    action: build
+    purpose: >
+      Serves a service's schema and handlers as one Node HTTP process
+    owns:
+      - starting a service from its schema, handlers and settings
+      - setting up the token check from the service's settings
+      - the MCP endpoint's address as the service's one audience
+      - routing each request to its surface
+      - refusing a tokenless request to a path no surface serves
+      - how long a request may take to arrive
+      - listening for HTTP/1.1, HTTP/2 or both, each on its own port
+      - how long an HTTP/2 call may run and a connection sit idle
+      - how many calls one HTTP/2 connection may have open
+      - no go-ahead for a body until a surface has checked the token
+      - hiding the details of failures outside an operation
+      - keeping callers' tokens out of the log
+      - the login discovery document, at the address the settings give
+      - switching a surface off for one service
+      - opening the direct database connection the startup wall check
+        runs on
+      - refusing to start when that connection isn't set
+      - describing a service's name, scopes, roles and settings
+        without starting it or being able to run an operation
+    does-not:
+      - run operations itself
+      - serve any surface itself
+      - verify tokens itself
+    requirements:
+      - requirements.author.schema-and-handlers
+      - requirements.auth.valid-token
+      - requirements.auth.refused-before-body
+      - requirements.limits.request-body
+      - requirements.errors.no-internals
+      - requirements.mcp.login-discovery
+      - requirements.tenancy.unguarded-table-refused
+      - requirements.tenancy.privileged-login-refused
+      - requirements.deploy.one-run-from-code
+    why-separate: >
+      It is the only piece that knows every surface and the process,
+      and it changes with the deployment rather than with any one
+      surface
+
+connections:
+  host-runs-operations:
+    from: components.service-surfaces-host
+    to: components.graphql-command-runner
+    uses:
+      - prepare a service from its schema and handlers
+      - run the startup wall check on a direct connection
+      - describe a service's operations, roles and scopes
+    contract-owner: components.graphql-command-runner
+  host-sets-up-token-check:
+    from: components.service-surfaces-host
+    to: components.jwt-tenant-auth
+    uses:
+      - set up the token check from the settings
+      - list the trusted issuers
+      - authenticate a request's headers
+    contract-owner: components.jwt-tenant-auth
+  host-mounts-graphql:
+    from: components.service-surfaces-host
+    to: components.graphql-surface
+    uses: [handle a GraphQL request]
+    contract-owner: components.graphql-surface
+  host-mounts-connect:
+    from: components.service-surfaces-host
+    to: components.connect-surface
+    uses: [handle a Connect request]
+    contract-owner: components.connect-surface
+  host-mounts-mcp:
+    from: components.service-surfaces-host
+    to: components.mcp-tools-surface
+    uses: [handle an MCP request]
+    contract-owner: components.mcp-tools-surface
+  host-mounts-rest:
+    from: components.service-surfaces-host
+    to: components.rest-surface
+    uses: [handle a REST request, serve the OpenAPI document]
+    contract-owner: components.rest-surface
+  host-mounts-jsonrpc:
+    from: components.service-surfaces-host
+    to: components.jsonrpc-surface
+    uses: [handle a JSON-RPC request]
+    contract-owner: components.jsonrpc-surface
+  host-refuses:
+    from: components.service-surfaces-host
+    to: components.node-http-refusal
+    uses: [refuse and close, take requests in turn]
+    contract-owner: components.node-http-refusal
+  setup-describes-service:
+    from: components.service-deployment-setup
+    to: components.service-surfaces-host
+    uses: [describe a service without starting it]
+    contract-owner: components.service-surfaces-host

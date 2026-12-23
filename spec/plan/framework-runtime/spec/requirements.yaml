@@ -1,0 +1,92 @@
+# Requirement statements of the framework-runtime solution, as its
+# statement script prints them. Statements only, never cases.
+auth:
+  refused-before-body: >
+    Someone without a valid token can't reach a service's request
+    parsers or make it do meaningful work. Nothing they send beyond
+    a request's headers is parsed or kept, on any surface, and they
+    are refused without the service waiting for, or asking for, the
+    rest. The same holds for a token that carries no user or lists
+    no tenant.
+  valid-token: >
+    Only a caller holding a token that one of the service's trusted
+    issuers issued for this service, and that is still in date, can
+    run an operation or learn anything from the service, on any
+    surface. The token travels as a bearer token in the
+    Authorization header and nowhere else. A request without a valid
+    one is refused as unauthenticated, in its surface's own form,
+    the same whether or not what it names exists; only the login
+    discovery document is served without one. Nobody gets a token
+    accepted by forging it, by borrowing one meant for another
+    issuer or another service, by pointing the service at keys of
+    their own, or by making one that never lapses, and a key its
+    issuer withdraws stops working soon after. A service can't end
+    up trusting development keys by accident: unless it is
+    explicitly started for development or testing, it is in
+    production. When the service can't tell whether a token is good,
+    because its issuer can't be reached or its key may be new, the
+    call fails as an internal error and not as unauthenticated, so
+    the caller retries and doesn't log in again; and a caller can't
+    make the service pester an issuer for keys.
+author:
+  schema-and-handlers: >
+    A service author writes only a GraphQL schema, entity specs, one
+    handler per operation, the SQL migrations for the service's own
+    tables, and the few lines that put these together and start the
+    service. Migrations name no login and leave out the runtime's
+    tables. Code generated from the schema is passed on as it was
+    generated. The service serves every operation on GraphQL, MCP,
+    REST, JSON-RPC and Connect, less any surface the service turns
+    off. A service whose operations and handlers don't match one to
+    one refuses to start and names every mismatch.
+deploy:
+  one-run-from-code: >
+    The owner puts a service built on the runtime online, sign-in
+    and database included, with one run that reads what it needs
+    from the service itself. The owner doesn't copy a name, scope,
+    role or address from one place to another by hand, and the
+    service answers a signed-in caller when the run ends. Running it
+    again with nothing changed changes nothing.
+errors:
+  no-internals: >
+    A failure nobody declared, such as a bug, a database error or a
+    timeout, reaches the caller on every surface as a generic
+    internal error with no stack trace, SQL, constraint name or
+    stored value in it. The server's log records it with enough to
+    find the cause, and never any part of the caller's token.
+limits:
+  request-body: >
+    A caller can't exhaust a service's memory, or tie it up, with a
+    request body. What a surface will hold or parse of one is
+    bounded, whether or not the request says how long it is, and a
+    body that stops arriving doesn't keep its request open for long.
+    The service's settings give both bounds, and the defaults suit a
+    small service. A caller who goes over is refused; the connection
+    may close before they can read why.
+mcp:
+  login-discovery: >
+    An MCP client can find out how to log in. The protected-resource
+    metadata is served without a token. It names the MCP endpoint as
+    the resource, at the public address the service's settings give
+    whatever the request's host or forwarded headers say, the
+    trusted issuers as its authorization servers, and the service's
+    read and write scopes. That resource is the service's audience,
+    so a token issued for it is valid. A call without a valid token
+    gets a 401 whose challenge points at that metadata. A call whose
+    token lacks the scope its tool needs gets a 403
+    insufficient_scope challenge naming the scope and pointing at
+    the metadata.
+tenancy:
+  privileged-login-refused: >
+    A service doesn't start with a database login the tenant wall
+    doesn't hold, such as one that owns the tables or is exempt from
+    row-level security. Every operation would then see every
+    tenant's rows, and nothing would show it. The refusal says which
+    login and why.
+  unguarded-table-refused: >
+    A table that holds tenants' rows isn't served unless the wall is
+    really on it. A service author's slip, such as a policy that was
+    never forced, a key that leaves out the tenant, or a view or
+    copy that sidesteps the policy, stops the service before it
+    serves anything, naming the table and the slip, where it would
+    otherwise quietly show one household another's rows.

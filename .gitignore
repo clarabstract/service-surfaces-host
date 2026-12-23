@@ -2,3 +2,11 @@ node_modules/
 dist/
 .data/
 .tmp/
+spec/conventions/security-conditions.md
+
+# Review working files. The review records are committed.
+review/*
+!review/provenance.yaml
+!review/attention.json
+!review/ticks.yaml
+findings/
