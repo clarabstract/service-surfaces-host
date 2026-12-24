@@ -21,6 +21,8 @@ const SIBLINGS = [
   'mcp-tools-surface',
   'rest-surface',
   'jsonrpc-surface',
+  'admin-ui-surface',
+  'graphql-admin-ui',
 ];
 
 function digest(dir) {

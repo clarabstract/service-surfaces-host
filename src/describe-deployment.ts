@@ -1,3 +1,4 @@
+import { ADMIN_UI_PATHS } from 'admin-ui-surface';
 import { describeService } from 'graphql-command-runner';
 import { readHostPart, runnerDefinition } from './definition.ts';
 import { Problems } from './errors.ts';
@@ -24,15 +25,15 @@ import type { DeploymentDescription, HostedServiceDefinition } from './types.ts'
  * @throws {ServiceDefinitionError} The runner's own error, unchanged:
  *   the definition has a problem that the runner's `describeService`
  *   finds.
- * @throws {ServiceConfigurationError} `surfaces` or `connectService`
- *   breaks a rule `HostedServiceDefinition` gives.
+ * @throws {ServiceConfigurationError} `surfaces`, `adminUi` or
+ *   `connectService` breaks a rule `HostedServiceDefinition` gives.
  *
  * Doing something with the description, and running the service's
  * migrations, which it says nothing about, are the setup's.
  */
 export function describeDeployment(service: HostedServiceDefinition): DeploymentDescription {
   const problems = new Problems();
-  const { surfaces } = readHostPart(service, problems);
+  const { surfaces, adminUi } = readHostPart(service, problems);
   problems.check();
   const { name, scopes, roles } = describeService(runnerDefinition(service));
   const schemas = service.schemas === undefined ? ['public'] : service.schemas;
@@ -42,8 +43,9 @@ export function describeDeployment(service: HostedServiceDefinition): Deployment
     roles: roles.map((role) => ({ name: role.name, description: role.description })),
     audiencePath: AUDIENCE_PATH,
     surfaces: [...surfaces],
+    adminUi: adminUi ? { signInReturnPath: ADMIN_UI_PATHS.signInReturn } : null,
     // Unchecked, as the contract says: something that isn't a list goes on as it is.
     schemas: Array.isArray(schemas) ? [...(schemas as readonly string[])] : schemas,
-    settings: describedSettings(),
+    settings: describedSettings(adminUi),
   };
 }

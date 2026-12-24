@@ -1,9 +1,10 @@
 // The settings `startService` is given, checked. They may come from JSON, so
 // types are checked too. No message holds a value.
+import { signInProblems, type SignInApp } from 'admin-ui-surface';
 import { createTokenCheck, type FailureLogger, type TokenCheck, type TrustedIssuer } from 'jwt-tenant-auth';
 import { DEFAULT_MAX_REQUEST_BODY_SIZE, isBodySizeLimit } from 'node-http-refusal';
 import { isLoopbackAddress, readDatabaseUrl, trustsBundledAuthoritiesOnly, type DatabaseAddress } from './database-url.ts';
-import type { Problems } from './errors.ts';
+import { isObject, type Problems } from './errors.ts';
 import { AUDIENCE_PATH } from './login-discovery.ts';
 import type { ServiceSettings } from './types.ts';
 
@@ -138,4 +139,29 @@ export function readSettings(given: ServiceSettings, problems: Problems): ReadSe
     requestTimeoutMs: Math.max(1, Math.round((seconds as number) * 1000)),
     logger: logger as FailureLogger | undefined,
   };
+}
+
+/**
+ * Reads the admin UI's sign-in app, adding every problem. Only for a service
+ * whose admin UI is on: otherwise the setting isn't looked at. The rules are
+ * admin-ui-surface's.
+ */
+export function readSignInApp(given: ServiceSettings, problems: Problems): SignInApp | undefined {
+  const settings = (isObject(given) ? given : {}) as { readonly [S in keyof ServiceSettings]?: unknown };
+  const mode = modeOf(settings.mode);
+  const app = settings.signInApp;
+  if (app === undefined) {
+    if (mode === 'production') problems.add('signInApp', 'is missing: in production the admin UI needs an app to sign in with. Give one, or switch the admin UI off with adminUi: false');
+    return undefined;
+  }
+  if (!isObject(app)) {
+    problems.add('signInApp', "must be an object with the app's issuer and clientId");
+    return undefined;
+  }
+  const { issuer, clientId } = app as SignInApp;
+  // As written, which is how the token check gives them. A list it refuses has a problem of its own.
+  const trustedIssuers = Array.isArray(settings.trustedIssuers) ? settings.trustedIssuers.map((trusted: Partial<TrustedIssuer> | null) => trusted?.issuer as string) : [];
+  const found = signInProblems({ mode, signInApp: { issuer, clientId }, trustedIssuers });
+  problems.found.push(...found.map(({ object, message }) => ({ name: object, message })));
+  return { issuer, clientId };
 }

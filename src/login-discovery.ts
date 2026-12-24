@@ -1,6 +1,6 @@
 // OAuth 2.0 Protected Resource Metadata (RFC 9728) for the MCP endpoint, so
-// an MCP client can find out where to log in. It is the one thing the
-// service serves without a token.
+// an MCP client can find out where to log in. It is served
+// without a token.
 
 /** What follows the public origin in the service's one audience: the MCP endpoint's path. */
 export const AUDIENCE_PATH = '/mcp';

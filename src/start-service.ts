@@ -1,10 +1,13 @@
 import postgres from 'postgres';
+import { adminDocuments } from 'admin-ui-surface';
+import { readPageFiles } from 'graphql-admin-ui';
 import { createCommandRunner } from 'graphql-command-runner';
 import { createConnectSurface } from 'connect-surface';
 import { createGraphqlSurface } from 'graphql-surface';
 import { createJsonRpcSurface } from 'jsonrpc-surface';
 import { createMcpSurface } from 'mcp-tools-surface';
 import { createRestSurface } from 'rest-surface';
+import { adminUiMounts } from './admin-ui.ts';
 import { cleanLogger } from './clean-logger.ts';
 import { poolOptions, urlOf } from './database-url.ts';
 import { readHostPart, runnerDefinition } from './definition.ts';
@@ -12,10 +15,10 @@ import { Problems } from './errors.ts';
 import { createHttp1Listener } from './http1-listener.ts';
 import { createHttp2Listener } from './http2-listener.ts';
 import { listen, type Listener } from './listener.ts';
-import { loginDiscovery } from './login-discovery.ts';
+import { AUDIENCE_PATH, loginDiscovery } from './login-discovery.ts';
 import { handleEscapedErrors } from './process-errors.ts';
 import { createRouter, type Mount } from './router.ts';
-import { readSettings } from './settings.ts';
+import { readSettings, readSignInApp } from './settings.ts';
 import { noticingTokenless } from './tokenless-calls.ts';
 import type { HostedService, RunningService, ServiceSettings } from './types.ts';
 
@@ -50,7 +53,8 @@ async function endPool(sql: postgres.Sql, graceMs: number): Promise<void> {
  * 2. The runner checks the definition and the handlers, and then the
  *    database, on one connection to `directDatabaseUrl`. This happens
  *    whichever surfaces are off.
- * 3. Each surface that is on is set up.
+ * 3. Each surface that is on is set up, and then the admin UI if it
+ *    is on.
  * 4. The ports are opened. When this resolves, the service answers on
  *    every port it was given.
  *
@@ -79,8 +83,12 @@ async function endPool(sql: postgres.Sql, graceMs: number): Promise<void> {
  * @throws {ServiceConfigurationError} (by rejecting) A setting breaks
  *   a rule that `ServiceSettings` gives, such as no
  *   `directDatabaseUrl` or no port, an issuer breaks a rule of the
- *   token check's, or `surfaces` or `connectService` breaks a rule
- *   that `HostedServiceDefinition` gives.
+ *   token check's, or `surfaces`, `adminUi` or `connectService`
+ *   breaks a rule that `HostedServiceDefinition` gives. So does a
+ *   production service whose admin UI is on and that has no
+ *   `signInApp`. That problem's `name` is `signInApp`, and so it is
+ *   in every mode for one that isn't an object. For one that breaks a
+ *   rule it is `signInApp.issuer` or `signInApp.clientId`.
  * @throws {ServiceDefinitionError} (by rejecting) The runner's own
  *   error, unchanged: such as operations and handlers that don't
  *   match one to one, with every mismatch named, or `schemas` it
@@ -93,6 +101,13 @@ async function endPool(sql: postgres.Sql, graceMs: number): Promise<void> {
  *   error, unchanged: a table the wall isn't really on, or a login
  *   that it doesn't hold, named with the reason. This package doesn't
  *   export the class, so tell it by its `name`, `TenantWallError`.
+ * @throws {AdminUiSetupError} (by rejecting) admin-ui-surface's own
+ *   error, unchanged, when the admin UI is on and can't be set up for
+ *   this service, such as when the ID of one of its `documents`
+ *   starts with `admin-ui:`. It comes from step 3, so never before
+ *   the database has passed, and is never about `signInApp`. This
+ *   package doesn't export the class, so tell it by its `name`,
+ *   `AdminUiSetupError`.
  * @throws {Error} (by rejecting) A surface's own error, unchanged,
  *   when that surface can't serve this service, such as when
  *   `connectService` no longer matches the schema.
@@ -106,7 +121,8 @@ async function endPool(sql: postgres.Sql, graceMs: number): Promise<void> {
 export async function startService(service: HostedService, settings: ServiceSettings): Promise<RunningService> {
   const problems = new Problems();
   const read = readSettings(settings, problems);
-  const { surfaces, connectService } = readHostPart(service, problems);
+  const { surfaces, connectService, adminUi } = readHostPart(service, problems);
+  const signInApp = adminUi ? readSignInApp(settings, problems) : undefined;
   problems.check();
 
   const logger = cleanLogger(read.logger);
@@ -133,6 +149,8 @@ export async function startService(service: HostedService, settings: ServiceSett
       : null;
     const { authenticate } = tokenCheck;
     const shared = { runner, maxRequestBodySize, logger };
+    const own = definition.documents;
+    const registeredDocuments = adminUi ? { ...own, ...adminDocuments(runner.service, own ?? {}) } : own;
     const mounts = surfaces.map((surface): Mount => {
       switch (surface) {
         case 'graphql': {
@@ -140,7 +158,7 @@ export async function startService(service: HostedService, settings: ServiceSett
             ...shared,
             tokenCheck,
             mode,
-            ...(definition.documents !== undefined ? { registeredDocuments: definition.documents } : {}),
+            ...(registeredDocuments !== undefined ? { registeredDocuments } : {}),
           });
           return { surface, path, handle };
         }
@@ -167,6 +185,11 @@ export async function startService(service: HostedService, settings: ServiceSett
         }
       }
     });
+
+    if (adminUi) {
+      const audience = read.publicOrigin + AUDIENCE_PATH;
+      mounts.push(...adminUiMounts({ service: runner.service, tokenCheck, audience, files: readPageFiles(), mode, logger, ...(signInApp ? { signInApp } : {}) }));
+    }
 
     let isClosing = false;
     const route = createRouter({ mounts, discovery, tokenCheck, logger, closing: () => isClosing });

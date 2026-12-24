@@ -1,8 +1,8 @@
-import { Problems } from './errors.ts';
+import { isObject, Problems } from './errors.ts';
 import type { ServiceSettings, SettingDescription } from './types.ts';
 
 interface Variable extends SettingDescription {
-  readonly form: 'text' | 'list' | 'digits';
+  readonly form: 'text' | 'list' | 'object' | 'digits';
 }
 
 /** Every setting read from the environment, in the order they are described. */
@@ -15,11 +15,13 @@ const VARIABLES: readonly Variable[] = [
   { setting: 'http2Port', variable: 'HTTP2_PORT', required: false, secret: false, form: 'digits' },
   { setting: 'maxRequestBodyBytes', variable: 'MAX_REQUEST_BODY_BYTES', required: false, secret: false, form: 'digits' },
   { setting: 'requestTimeoutSeconds', variable: 'REQUEST_TIMEOUT_SECONDS', required: false, secret: false, form: 'digits' },
+  // Needed only while the admin UI is on, which only the service's definition says.
+  { setting: 'signInApp', variable: 'SIGN_IN_APP', required: false, secret: false, form: 'object' },
 ];
 
-/** The settings as `describeDeployment` gives them. */
-export function describedSettings(): SettingDescription[] {
-  return VARIABLES.map(({ setting, variable, required, secret }) => ({ setting, variable, required, secret }));
+/** The settings as `describeDeployment` gives them, for a service whose admin UI is on or off. */
+export function describedSettings(adminUi: boolean): SettingDescription[] {
+  return VARIABLES.map(({ setting, variable, required, secret }) => ({ setting, variable, required: required || (setting === 'signInApp' && adminUi), secret }));
 }
 
 /**
@@ -40,13 +42,19 @@ export function describedSettings(): SettingDescription[] {
  * | `HTTP2_PORT` | `http2Port` | digits |
  * | `MAX_REQUEST_BODY_BYTES` | `maxRequestBodyBytes` | digits |
  * | `REQUEST_TIMEOUT_SECONDS` | `requestTimeoutSeconds` | digits |
+ * | `SIGN_IN_APP` | `signInApp` | a JSON object |
  *
- * The first four are required. A variable that is empty or only white
- * space counts as missing. When neither `HTTP1_PORT` nor `HTTP2_PORT`
- * is there, `PORT`, which Cloud Run sets, is the HTTP/1.1 port. So a
- * service that should speak HTTP/2 there, which native gRPC needs, is
- * given `HTTP2_PORT` with the container's port, and `PORT` is then
- * ignored.
+ * The first four are required. `SIGN_IN_APP` is needed too by a
+ * service whose admin UI is on, but this function isn't told the
+ * service, so it is `startService` that refuses without it. It looks
+ * like this:
+ * `{"issuer":"https://example.eu.auth0.com/","clientId":"abc123"}`.
+ * A variable that is empty or only white space counts as missing.
+ *
+ * When neither `HTTP1_PORT` nor `HTTP2_PORT` is there, `PORT`, which
+ * Cloud Run sets, is the HTTP/1.1 port. So a service that should
+ * speak HTTP/2 there, which native gRPC needs, is given `HTTP2_PORT`
+ * with the container's port, and `PORT` is then ignored.
  *
  * No variable gives the mode, so a service started this way is in
  * production. To run one for development or tests, its start file
@@ -82,14 +90,14 @@ export function settingsFromEnvironment(environment: { readonly [variable: strin
     else if (form === 'digits') settings[setting] = digits(variable, text);
     else {
       // What JSON.parse throws can quote the text, so only that it failed is said.
-      let list: unknown;
+      let value: unknown;
       try {
-        list = JSON.parse(text);
+        value = JSON.parse(text);
       } catch {
-        list = undefined;
+        value = undefined;
       }
-      if (Array.isArray(list)) settings[setting] = list;
-      else problems.add(variable, 'must be a JSON list');
+      if (form === 'list' ? Array.isArray(value) : isObject(value)) settings[setting] = value;
+      else problems.add(variable, form === 'list' ? 'must be a JSON list' : 'must be a JSON object');
     }
   }
   if (textOf('HTTP1_PORT') === undefined && textOf('HTTP2_PORT') === undefined) {

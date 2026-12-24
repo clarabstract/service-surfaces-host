@@ -13,7 +13,7 @@ import { ServiceConfigurationError, describeDeployment, settingsFromEnvironment,
 import { poolOptions, readDatabaseUrl, urlOf } from '../../src/database-url.ts';
 import { cleanedText } from '../../src/clean-logger.ts';
 import { Problems } from '../../src/errors.ts';
-import { modeOf, readSettings } from '../../src/settings.ts';
+import { modeOf, readSettings, readSignInApp } from '../../src/settings.ts';
 import { service } from '../fixtures/media-wishlist/service.ts';
 
 // Whatever this machine adds to them, the tests start from Node's own authorities.
@@ -60,7 +60,7 @@ describe('the settings', () => {
   });
 
   it('are refused all at once, whatever type they have, by startService too', async () => {
-    const all = ['databaseUrl', 'directDatabaseUrl', 'publicAddress', 'trustedIssuers', 'http1Port'];
+    const all = ['databaseUrl', 'directDatabaseUrl', 'publicAddress', 'trustedIssuers', 'http1Port', 'signInApp'];
     for (const settings of [undefined, null, 'x', 7, [], {}]) {
       await assert.rejects(startService(service, settings as never), (error: unknown) => {
         assert.ok(error instanceof ServiceConfigurationError);
@@ -125,6 +125,50 @@ describe('the settings', () => {
     for (const seconds of [0.5, 3600]) assert.deepEqual(namesOf({ requestTimeoutSeconds: seconds }), []);
     for (const logger of [null, {}, 'console', { error() {} }]) assert.deepEqual(namesOf({ logger }), ['logger']);
     assert.deepEqual(namesOf({ logger: console }), []);
+  });
+});
+
+describe("the admin UI's sign-in app", () => {
+  const app = { issuer: ISSUER.issuer, clientId: 'abc' };
+  const named = (overrides: Record<string, unknown>) => {
+    const problems = new Problems();
+    readSignInApp({ ...base, ...overrides } as never, problems);
+    for (const { name, message } of problems.found) {
+      assert.ok(message.startsWith(name), message);
+      assert.doesNotMatch(message, /secret/, 'no value is repeated');
+    }
+    return problems.found.map(({ name }) => name);
+  };
+
+  it('is needed in production alone', () => {
+    for (const mode of [undefined, 'production', 'Test']) assert.deepEqual(named({ mode }), ['signInApp'], String(mode));
+    for (const mode of ['test', 'development']) assert.deepEqual(named({ mode }), [], mode);
+    assert.deepEqual(named({ signInApp: app }), []);
+  });
+
+  it('is refused in every mode when it breaks a rule', () => {
+    for (const mode of [undefined, 'test', 'development']) {
+      for (const signInApp of [null, 'secret', 7, [], [app], true]) assert.deepEqual(named({ mode, signInApp }), ['signInApp'], JSON.stringify(signInApp));
+      for (const issuer of [undefined, 'https://secret.example/', ISSUER.issuer.slice(0, -1), 7]) assert.deepEqual(named({ mode, signInApp: { ...app, issuer } }), ['signInApp.issuer'], String(issuer));
+      for (const clientId of [undefined, '', 7]) assert.deepEqual(named({ mode, signInApp: { ...app, clientId } }), ['signInApp.clientId'], String(clientId));
+      assert.deepEqual(named({ mode, signInApp: {} }), ['signInApp.issuer', 'signInApp.clientId']);
+    }
+  });
+
+  it('stops startService together with every other problem, and is not looked at while the admin UI is off', async () => {
+    const names = async (overrides: object, settings: object) => {
+      try {
+        await startService({ ...service, ...overrides }, { ...base, http1Port: 'x', ...settings } as never);
+        return assert.fail('it started');
+      } catch (error) {
+        assert.ok(error instanceof ServiceConfigurationError, String(error));
+        return error.problems.map(({ name }) => name);
+      }
+    };
+    assert.deepEqual(await names({}, {}), ['http1Port', 'signInApp']);
+    assert.deepEqual(await names({ adminUi: false }, { signInApp: 'x' }), ['http1Port']);
+    assert.deepEqual(await names({ adminUi: 'no' }, {}), ['http1Port', 'adminUi'], 'nothing asks for a sign-in app as well');
+    assert.deepEqual(await names({ surfaces: { graphql: false } }, { signInApp: 'x' }), ['http1Port']);
   });
 });
 
@@ -289,6 +333,13 @@ describe('settingsFromEnvironment', () => {
     assert.deepEqual(rest, { http1Port: 80, http2Port: 81, maxRequestBodyBytes: 5, requestTimeoutSeconds: 7 });
   });
 
+  it('reads SIGN_IN_APP as a JSON object, and leaves its rules and its absence to startService', () => {
+    const signInApp = { issuer: ISSUER.issuer, clientId: 'abc' };
+    assert.deepEqual(settingsFromEnvironment({ ...required, SIGN_IN_APP: JSON.stringify(signInApp) }).signInApp, signInApp);
+    for (const SIGN_IN_APP of ['', ' ']) assert.equal('signInApp' in settingsFromEnvironment({ ...required, SIGN_IN_APP }), false);
+    for (const SIGN_IN_APP of ['secret', '[]', 'null', '"x"', '7']) assert.deepEqual(problems({ ...required, SIGN_IN_APP }), ['SIGN_IN_APP'], SIGN_IN_APP);
+  });
+
   it('takes PORT as the HTTP/1.1 port only when neither port has a variable of its own', () => {
     const ports = (environment: Record<string, string>) => {
       const { http1Port, http2Port } = settingsFromEnvironment({ ...required, ...environment });
@@ -316,7 +367,7 @@ describe('describeDeployment', () => {
     assert.deepEqual(JSON.parse(JSON.stringify(description)), description);
     assert.deepEqual(
       { ...description, settings: undefined, roles: description.roles.map((role) => role.name) },
-      { name: 'media-wishlist', scopes: { read: 'media-wishlist:read', write: 'media-wishlist:write' }, roles: ['CHAT', 'SCRIPT'], audiencePath: '/mcp', surfaces: ['graphql', 'rest', 'jsonrpc', 'connect', 'mcp'], schemas: ['public'], settings: undefined },
+      { name: 'media-wishlist', scopes: { read: 'media-wishlist:read', write: 'media-wishlist:write' }, roles: ['CHAT', 'SCRIPT'], audiencePath: '/mcp', surfaces: ['graphql', 'rest', 'jsonrpc', 'connect', 'mcp'], adminUi: { signInReturnPath: '/admin/' }, schemas: ['public'], settings: undefined },
     );
     assert.deepEqual(description.settings.map((s) => [s.setting, s.variable, s.required, s.secret]), [
       ['databaseUrl', 'DATABASE_URL', true, true],
@@ -327,7 +378,19 @@ describe('describeDeployment', () => {
       ['http2Port', 'HTTP2_PORT', false, false],
       ['maxRequestBodyBytes', 'MAX_REQUEST_BODY_BYTES', false, false],
       ['requestTimeoutSeconds', 'REQUEST_TIMEOUT_SECONDS', false, false],
+      ['signInApp', 'SIGN_IN_APP', true, false],
     ]);
+  });
+
+  it('says whether the admin UI is on, and needs its sign-in app only then', () => {
+    const told = (overrides: Partial<HostedServiceDefinition>) => {
+      const { adminUi, settings } = describeDeployment({ ...definition, ...overrides });
+      return [adminUi, settings.at(-1)];
+    };
+    const setting = (required: boolean) => ({ setting: 'signInApp', variable: 'SIGN_IN_APP', required, secret: false });
+    assert.deepEqual(told({ adminUi: true }), [{ signInReturnPath: '/admin/' }, setting(true)]);
+    assert.deepEqual(told({ adminUi: false }), [null, setting(false)]);
+    assert.deepEqual(told({ adminUi: true, surfaces: { graphql: false } }), [null, setting(false)], 'off without GraphQL');
   });
 
   it('never looks at handlers, and gives surfaces in order and schemas unchecked', () => {
@@ -359,5 +422,9 @@ describe('describeDeployment', () => {
     for (const connectService of [undefined, null, {}, 'x', { typeName: 'x' }]) assert.deepEqual(problems({ connectService }), ['connectService'], String(connectService));
     const api = { ...service.connectService!, typeName: 'api' };
     assert.deepEqual(problems({ connectService: api }), ['connectService'], "a path that is the REST surface's");
+    const admin = { ...service.connectService!, typeName: 'admin' };
+    assert.deepEqual(problems({ connectService: admin }), ['connectService'], "a path that is the admin UI's");
+    for (const off of [{ adminUi: false }, { surfaces: { graphql: false } }]) assert.deepEqual(problems({ connectService: admin, ...off }), []);
+    for (const adminUi of [null, 0, 'false', {}]) assert.deepEqual(problems({ adminUi, surfaces: { graphql: false } }), ['adminUi'], String(adminUi));
   });
 });

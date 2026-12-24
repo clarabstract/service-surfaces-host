@@ -15,9 +15,10 @@ pool, the [command runner](../graphql-command-runner), the
 [token check](../jwt-tenant-auth) and each surface that is switched on
 ([GraphQL](../graphql-surface), [REST](../rest-surface),
 [JSON-RPC](../jsonrpc-surface), [Connect](../connect-surface),
-[MCP](../mcp-tools-surface)), and serves them on an HTTP/1.1 port, an HTTP/2
-port or both. It runs no operation and serves no surface itself: it only
-routes. A service depends on this package alone.
+[MCP](../mcp-tools-surface)) and the [admin UI](../admin-ui-surface), and serves
+them on an HTTP/1.1 port, an HTTP/2 port or both. It runs no operation and
+serves no surface itself: it routes, and holds calls to its own limits. A
+service depends on this package alone.
 
 ## Usage
 
@@ -66,6 +67,7 @@ function promises.
 | `directDatabaseUrl` | `DIRECT_DATABASE_URL` | required |
 | `publicAddress` | `PUBLIC_ADDRESS` | required |
 | `trustedIssuers` | `TRUSTED_ISSUERS` (a JSON list) | required |
+| `signInApp` | `SIGN_IN_APP` (a JSON object) | required in production while the admin UI is on |
 | `http1Port` | `HTTP1_PORT`, or `PORT` if neither port has a variable | not served |
 | `http2Port` | `HTTP2_PORT` | not served |
 | `maxRequestBodyBytes` | `MAX_REQUEST_BODY_BYTES` | 1 MiB |
@@ -104,6 +106,28 @@ Create the runner's table with the re-exported `IDEMPOTENCY_KEY_TABLE_SQL` and
 grant the login SELECT, INSERT and UPDATE on it. Give the login a
 `statement_timeout` as well (see the runner's README).
 
+## The admin UI
+
+On by default at `/admin`: a page with a form for every operation the signed-in
+person may run. The page's files are [graphql-admin-ui](../graphql-admin-ui)'s
+and come with this package. It runs everything over GraphQL, so it is off
+wherever GraphQL is off. `adminUi: false` in the service switches it off alone.
+
+In production it needs `signInApp`, a public app (no secret) at one of the
+`trustedIssuers`, and the service doesn't start without it:
+
+```
+SIGN_IN_APP={"issuer":"https://example.eu.auth0.com/","clientId":"abc123"}
+```
+
+The app may send people back to `<public address>/admin/` and nowhere else.
+`describeDeployment` says so in `adminUi`. In development and test mode the app
+can be left out, and the page takes a token pasted in.
+
+While it is on, GraphQL has one more document for each operation, under an ID
+that starts with `admin-ui:`. A service with a document of its own under such
+an ID doesn't start.
+
 ## What is served
 
 | Path | By |
@@ -113,6 +137,7 @@ grant the login SELECT, INSERT and UPDATE on it. Give the login a
 | `/jsonrpc` | JSON-RPC |
 | `/<package>.<Service>/...` | Connect, gRPC-Web and native gRPC (HTTP/2 only) |
 | `/mcp` | MCP |
+| `/admin`, `/admin/...` | the admin UI: its page and how to sign in without a token, the rest with one |
 | GET or HEAD `/.well-known/oauth-protected-resource/mcp` | the host: the login discovery document ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728.html)), without a token |
 
 Paths are compared exactly as sent, after the query string is cut off. Any
@@ -133,10 +158,15 @@ and test mode it listens on 127.0.0.1.
 | Request not whole in `requestTimeoutSeconds` | 408 | the call is reset |
 | Call open 60 s past that | | the call is reset |
 | Answer not taken 5 s after a token was refused | | the call is reset |
+| Admin page file not taken in 60 s | the connection is closed | the call is reset |
 | Malformed | 400 | Node ends the connection |
 | Nothing asked for after an answer | closed after 5 s | closed after 30 s with no call open |
 | At once on one connection | one runs, 8 wait, a ninth closes it | 100 calls, one more is refused as retryable |
 | Resets by the client | | 1000 in a burst, then 33 a second |
+
+One process sends at most 64 MiB of the admin page's files in each 10 minutes.
+After that a GET of one gets 503 with `Retry-After: 600` until the next 10
+minutes, and everything else goes on.
 
 HTTP/1.1 answers here are bare, and the connection closes. Nothing caps the
 number of connections: that belongs in front of the service.
@@ -195,6 +225,9 @@ numbers. A service that doesn't want this switches Connect off.
   seconds. Node doesn't say when a later one starts, so one can dangle while
   another call keeps the connection open, and holds up to 64 KiB.
 
+- An answer counts as taken over HTTP/1.1 once the operating system has it,
+  which can be before the client does. Its connection is then an idle one.
+
 ## Not verified
 
 - A database with TLS, in the tests: they check the certificate settings given
@@ -214,7 +247,9 @@ npm run test:unit
 ```
 
 The siblings are installed as copies, not symlinks (`install-links=true` in
-`.npmrc`), so that all of them share one copy of `graphql`. npm doesn't
+`.npmrc`), so that the surfaces and the runner share one copy of `graphql`.
+(graphql-admin-ui brings one of its own, which is only used in the browser, and
+the other libraries its page is built from: nothing here loads them.) npm doesn't
 refresh a copy when only its files change: run `npm run refresh-siblings`
 after rebuilding one. `npm test` refuses to run against stale copies.
 

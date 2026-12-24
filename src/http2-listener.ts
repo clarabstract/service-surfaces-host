@@ -1,6 +1,7 @@
 import http2 from 'node:http2';
 import type net from 'node:net';
 import type { FailureLogger } from 'jwt-tenant-auth';
+import { cutOffCall, resetCall } from './cut-off.ts';
 import { fixedCode } from './failure-record.ts';
 import { HEADERS_TIMEOUT_MS, MAX_HEADER_BYTES } from './http1-listener.ts';
 import type { Listener } from './listener.ts';
@@ -74,24 +75,6 @@ export function createHttp2Listener(
   >();
   let stopping: Promise<void> | undefined;
 
-  /** Resets a call, and lets go of what Node holds of its body: Node keeps a stream whose paused request has some left. */
-  const reset = (stream: http2.ServerHttp2Stream, code: number) => {
-    stream.close(code);
-    stream.resume();
-  };
-  /**
-   * Gives the answer to a call without a valid token its few seconds. Normally
-   * the call ends as soon as the answer is written, but a client that takes
-   * nothing can keep it from ever being written.
-   */
-  const limitAnswer = (stream: http2.ServerHttp2Stream) => {
-    const timer = setTimeout(() => {
-      if (stream.closed) stream.destroy();
-      else reset(stream, http2.constants.NGHTTP2_CANCEL);
-    }, tokenlessAnswerMs);
-    if (stream.destroyed) clearTimeout(timer);
-    else stream.once('close', () => clearTimeout(timer));
-  };
   const refused = (code: string) => logger.warn('ended an HTTP/2 call that was over a limit', { code });
 
   /**
@@ -134,7 +117,7 @@ export function createHttp2Listener(
         if (stream.closed) return void stream.destroy();
         if (!overdue()) return;
         if (!stream.headersSent) refused(code);
-        reset(stream, http2.constants.NGHTTP2_CANCEL);
+        resetCall(stream, http2.constants.NGHTTP2_CANCEL);
       }, ms);
     const timers = [
       checkAfter(requestTimeoutMs, 'request_timeout', () => stream.state.remoteClose !== 1),
@@ -159,7 +142,7 @@ export function createHttp2Listener(
   const onRequest = (req: http2.Http2ServerRequest, res: http2.Http2ServerResponse) => {
     if (headerListSize(req.rawHeaders) > MAX_HEADER_BYTES) {
       refused('headers_too_large');
-      reset(res.stream, http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
+      resetCall(res.stream, http2.constants.NGHTTP2_ENHANCE_YOUR_CALM);
       return;
     }
     // Node keeps the first of two Authorization headers and drops the other. Joined, they are no token.
@@ -167,7 +150,8 @@ export function createHttp2Listener(
     if (given.length > 1) req.headers.authorization = given.join(', ');
     const { stream } = res;
     handleCall(
-      () => limitAnswer(stream),
+      // Normally the call ends as soon as the answer is written, but a client that takes nothing can keep it from ever being written.
+      () => cutOffCall(stream, tokenlessAnswerMs),
       () => route(req as unknown as Parameters<Route>[0], res as unknown as Parameters<Route>[1]),
     );
   };

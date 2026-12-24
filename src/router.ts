@@ -12,11 +12,11 @@ import { answeredWithoutToken } from './tokenless-calls.ts';
 export type Route = (req: IncomingMessage, res: ServerResponse) => void;
 
 /**
- * A surface as the router sees it, in the shape each surface gives: the one
- * `path` it answers, or a `pathPrefix` (ending with `/`) for every path under
+ * A surface as the router sees it, or the admin UI, whose `surface` is null:
+ * the one `path` it answers, or a `pathPrefix` (ending with `/`) for every path under
  * it, and its handler.
  */
-export type Mount = { readonly surface: Surface; readonly handle: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> } & (
+export type Mount = { readonly surface: Surface | null; readonly handle: (req: IncomingMessage, res: ServerResponse) => void | Promise<void> } & (
   | { readonly path: string }
   | { readonly pathPrefix: string }
 );
@@ -56,7 +56,7 @@ function turnAway(req: IncomingMessage, res: ServerResponse): void {
 
 /**
  * The request listener. It only routes: the login discovery document (GET or
- * HEAD, the one thing served without a token), each surface by its exact path
+ * HEAD, the one thing the host itself serves without a token), each surface by its exact path
  * or prefix, and for anything else the token check's refusal, or a 404 for a
  * caller. It reads no body, sends no `100 Continue` (a surface does, once it
  * has checked the token) and takes each request on an HTTP/1.1 connection in

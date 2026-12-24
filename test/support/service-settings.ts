@@ -18,6 +18,8 @@ export const PUBLIC_ADDRESS = 'https://wishlist.example.test';
 export const AUDIENCE = `${PUBLIC_ADDRESS}/mcp`;
 export const READ = `${SERVICE_NAME}:read`;
 export const WRITE = `${SERVICE_NAME}:write`;
+/** The admin page's app at the issuer. */
+export const CLIENT_ID = 'admin-page-app';
 export const DISCOVERY_PATH = '/.well-known/oauth-protected-resource/mcp';
 
 export interface TokenRequest {
@@ -49,6 +51,7 @@ export function settingsFor(db: TestDatabase, issuer: Pick<LocalIssuer, 'trusted
     directDatabaseUrl: db.url(ROLES.service),
     publicAddress: PUBLIC_ADDRESS,
     trustedIssuers: [issuer.trustedIssuer],
+    signInApp: { issuer: issuer.trustedIssuer.issuer, clientId: CLIENT_ID },
     http1Port: 0,
     mode: 'test',
     logger: memoryLogger(),

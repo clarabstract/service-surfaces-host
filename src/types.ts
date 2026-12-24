@@ -1,5 +1,6 @@
 // The public types, with what each promises.
 import type { DescService } from '@bufbuild/protobuf';
+import type { SignInApp } from 'admin-ui-surface';
 import type { FailureRecord, Handler, ServiceDefinition, Surface } from 'graphql-command-runner';
 import type { FailureLogger, TrustedIssuer } from 'jwt-tenant-auth';
 
@@ -7,6 +8,10 @@ import type { FailureLogger, TrustedIssuer } from 'jwt-tenant-auth';
  * A service as its author writes it, without its handlers: the
  * runner's `ServiceDefinition`, and what only the host needs. Nothing
  * in it depends on where the service runs.
+ *
+ * Running and refusing documents is graphql-surface's. What the
+ * admin UI serves is admin-ui-surface's, and the page is
+ * graphql-admin-ui's.
  */
 export interface HostedServiceDefinition extends ServiceDefinition {
   /**
@@ -18,12 +23,20 @@ export interface HostedServiceDefinition extends ServiceDefinition {
    * `document_refused`, naming the document, rather than failing on
    * every call.
    *
-   * Outside development mode they are the only ones it runs: a
+   * While the admin UI is on, GraphQL has one more document for each
+   * operation: exactly what admin-ui-surface's `adminDocuments`
+   * gives. Their IDs start with `admin-ui:`, and a document here
+   * whose ID does too stops `startService` with an
+   * `AdminUiSetupError`. While it is off, none of them is there and
+   * no ID is kept.
+   *
+   * Outside development mode these are the only ones it runs: a
    * request that sends a document's text instead, introspection
-   * included, is refused as bad input. So in production a service
-   * with no `documents` answers no operation over GraphQL, though it
-   * starts, and its other surfaces serve every operation all the
-   * same. In development mode a request may also send any text.
+   * included, is refused as bad input. So in production, with no
+   * `documents` and the admin UI off, a service answers no operation
+   * over GraphQL, though it starts, and its other surfaces serve
+   * every operation all the same. In development mode a request may
+   * also send any text.
    *
    * How a request names a document is the GraphQL surface's.
    * Default: none.
@@ -40,6 +53,18 @@ export interface HostedServiceDefinition extends ServiceDefinition {
    */
   readonly surfaces?: { readonly [S in Surface]?: boolean };
   /**
+   * `false` switches the admin UI off for this service. Default: it
+   * is on. It is always off while `graphql` is off, whatever this
+   * says, and `true` is then no mistake.
+   *
+   * It isn't one of the `surfaces`, so it doesn't count as the one
+   * that has to stay on. Its page comes with this package, and there
+   * is nothing else to give for it here. In production it needs
+   * `ServiceSettings.signInApp`. While it is off, its addresses are
+   * answered like any other path nothing serves.
+   */
+  readonly adminUi?: boolean;
+  /**
    * The names of the schemas that handlers' unqualified names resolve
    * in, handed to the runner as given. Only the runner checks them,
    * so a list it can't use stops `startService` with a
@@ -51,7 +76,9 @@ export interface HostedServiceDefinition extends ServiceDefinition {
   /**
    * The service descriptor that `buf generate` wrote from the
    * protobuf contract generated from this schema. Needed while the
-   * Connect surface is on, and ignored while it is off.
+   * Connect surface is on, and ignored while it is off. Its type name
+   * can't be `api` while REST is on, or `admin` while the admin UI is
+   * on, because their paths would be the same.
    */
   readonly connectService?: DescService;
 }
@@ -141,6 +168,17 @@ export interface ServiceSettings {
    */
   readonly trustedIssuers: readonly TrustedIssuer[];
   /**
+   * The app at one of the `trustedIssuers` that the admin UI's page
+   * signs people in with, under the rules of admin-ui-surface's
+   * `SignInApp`. It holds no secret, and anyone can read it from the
+   * service.
+   *
+   * While the admin UI is on, the service doesn't start in production
+   * without it, and one that breaks a rule stops it in every mode.
+   * Ignored, and not checked, while the admin UI is off.
+   */
+  readonly signInApp?: SignInApp;
+  /**
    * The port to serve HTTP/1.1 on, in plain HTTP without TLS. Left
    * out, HTTP/1.1 isn't served. 0 takes any free port.
    */
@@ -178,9 +216,10 @@ export interface ServiceSettings {
   /**
    * Exactly `development` or `test` names that mode. Anything else,
    * another case or no value included, is production. One mode goes
-   * to the token check and to every surface. Only in development mode
-   * does GraphQL run documents that aren't in the service's
-   * `documents`; test mode is as strict as production there.
+   * to the token check, to every surface and to the admin UI. Only in
+   * development mode does GraphQL run documents other than the ones
+   * `HostedServiceDefinition.documents` says it has; test mode is as
+   * strict as production there.
    *
    * In development and test mode the service listens on `127.0.0.1`
    * only, and in production mode on every address. Since both ports
@@ -234,6 +273,27 @@ export interface DeploymentDescription {
    */
   readonly surfaces: readonly Surface[];
   /**
+   * `null` when the service's admin UI is off, whether by its own
+   * switch or because GraphQL is off. Otherwise the setup makes the
+   * sign-in app that the setting `signInApp` names.
+   *
+   * That app is a public one, with no secret. The setup lets it use
+   * the authorization code flow with PKCE and nothing else: no
+   * implicit or password grant, and no refresh token.
+   * As admin-ui-surface's `SignInDetails` says, the page asks for the
+   * service's audience and both of its `scopes`, and signs in only at
+   * an issuer whose authorization and token endpoints are on the
+   * issuer's own origin.
+   *
+   * `signInReturnPath` is what follows the origin of `publicAddress`
+   * in the one address that app may send a person back to, for
+   * signing in and after signing out. Build it as
+   * `new URL(publicAddress).origin + signInReturnPath`, and allow no
+   * other address and no wildcard. For `https://wishlist.example.org`
+   * it is `https://wishlist.example.org/admin/`.
+   */
+  readonly adminUi: { readonly signInReturnPath: '/admin/' } | null;
+  /**
    * The database schemas the service uses, or `['public']`: exactly
    * the list, in the same order, that `startService` hands to the
    * runner. They aren't checked here.
@@ -260,7 +320,10 @@ export interface DeploymentDescription {
  * surfaces log their own.
  */
 export interface RequestFailureRecord {
-  /** The surface the request was for, or `null` if for none. */
+  /**
+   * The surface the request was for, or `null` if for none, the admin
+   * UI included.
+   */
   readonly surface: Surface | null;
   /** The error and its causes, in the form the runner logs them. */
   readonly errors: FailureRecord['errors'];
@@ -294,6 +357,14 @@ export interface RequestFailureRecord {
  * and `//graphql` are served by nothing. Whatever the method, the
  * surface answers, in its own form.
  *
+ * **The admin UI.** While it is on, `/admin` and every path that
+ * starts with `/admin/`, compared in the same way, go to
+ * admin-ui-surface, whose `AdminUiSurface` says how each is answered.
+ * It is given the service's one token check, audience, mode and
+ * logger, the settings' `signInApp`, and the page's built files as
+ * graphql-admin-ui ships them. What is said below of the surfaces
+ * holds for it too.
+ *
  * **The login discovery document.** While `mcp` is on, GET and HEAD
  * of `/.well-known/oauth-protected-resource/mcp` are answered 200
  * without a token, as `application/json`. For the public address
@@ -314,9 +385,14 @@ export interface RequestFailureRecord {
  * The servers are the trusted issuers, as written and in the
  * settings' order. The MCP surface is given the document's full
  * address, at the public address, for its challenges. Nothing in it
- * ever comes from the request. It is the one thing served without a
- * token: there is no open health check, and the OpenAPI document
- * needs a token.
+ * ever comes from the request.
+ *
+ * **Served without a token.** Only that document and, while the admin
+ * UI is on, its page's files with where and how to sign in. There is
+ * no open health check, and the OpenAPI document and the admin UI's
+ * description of the service need a token. The page's files are the
+ * one answer without a token that isn't small. The 64 MiB rule below
+ * bounds them, not the 1 KiB one.
  *
  * **Everything else.** For any other path, and any other method on
  * the discovery document's, the host checks the token itself:
@@ -377,7 +453,21 @@ export interface RequestFailureRecord {
  *   answer is written, without waiting for the rest of the request.
  *   When the client doesn't take the answer, the call is reset 5
  *   seconds after the token was refused. The login discovery document
- *   is held to the same.
+ *   is held to the same, and so are the admin UI's sign-in details.
+ * - The admin UI's page files have longer, since a slow line may
+ *   need it, on both protocols: 60 seconds from when the answer
+ *   began. One not fully taken by then is cut off: on HTTP/2 its
+ *   call is reset, and on HTTP/1.1 its connection closes.
+ * - One process sends at most 64 MiB of page file bodies in any of
+ *   the 10-minute spans that follow one another from its start. A
+ *   file counts whole when its answer begins. Once a span's 64 MiB
+ *   are reached, each further GET of a page file is answered 503,
+ *   with no body and `Retry-After: 600`, until the next span, and
+ *   the first such refusal in a span is logged at `warn` by a fixed
+ *   code. Sign-in details, the description and every surface aren't
+ *   counted and go on. So what strangers can make one process send
+ *   in page files is bounded whatever the page's size, at about
+ *   9 GiB a day, and so is what unread answers hold in memory.
  * - On HTTP/2, one over a limit has its call reset, and the
  *   connection's other calls go on. One connection has at most 100
  *   calls open, and one more is refused in a way that says it can be
@@ -445,6 +535,10 @@ export interface SettingDescription {
    * `HTTP1_PORT`, `HTTP2_PORT` or both, or else the platform's
    * `PORT`, which then is the HTTP/1.1 port. When either of the two
    * is set, `PORT` is ignored.
+   *
+   * For `signInApp` it is true exactly when the service's admin UI is
+   * on, since a service started from the environment is in
+   * production.
    */
   readonly required: boolean;
   /**

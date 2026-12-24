@@ -15,6 +15,9 @@ export class ServiceConfigurationError extends Error {
   }
 }
 
+/** Whether a value that may come from JSON is an object there: not null, and not a list. */
+export const isObject = (value: unknown): value is object => value !== null && typeof value === 'object' && !Array.isArray(value);
+
 /** Collects problems. Each message starts with the name it is about, and never holds the value given. */
 export class Problems {
   readonly found: ConfigurationProblem[] = [];
