@@ -247,9 +247,7 @@ npm run test:unit
 ```
 
 The siblings are installed as copies, not symlinks (`install-links=true` in
-`.npmrc`), so that the surfaces and the runner share one copy of `graphql`.
-(graphql-admin-ui brings one of its own, which is only used in the browser, and
-the other libraries its page is built from: nothing here loads them.) npm doesn't
+`.npmrc`), so that all of them share one copy of `graphql`. npm doesn't
 refresh a copy when only its files change: run `npm run refresh-siblings`
 after rebuilding one. `npm test` refuses to run against stale copies.
 
